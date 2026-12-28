@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -95,12 +96,74 @@ func (s *Service) SetChannelState(st *ChannelState) { s.state = st }
 // 而不是「这次请求最终会不会成功」。跟着重试会把「上游在限流」
 // 这种一眼能看出的状态藏起来，那正是用户点这个按钮时想知道的。
 func (s *Service) Probe(ctx context.Context, cand Candidate, body []byte) (*Attempt, error) {
-	// 传的是站内通用语（Chat）的路径，与真实转发完全一致：
-	// 探测报文也是 Chat 形状，由 convert.UpstreamRequest 按渠道协议统一改写路径与报文
+	// 探测报文是站内通用语（Chat）形状（model/messages/…，见 api/admin_channel_probe），
+	// 由 convert.UpstreamRequest 按凭据实际出站协议统一改写路径与报文
 	// （Anthropic -> /v1/messages，Responses -> /v1/responses，Gemini 把模型名写进路径）。
 	// 这里**不要**提前把路径换成目标协议的端点：那样会被 isChatPath 判成非对话请求，
 	// 于是报文不再被转换，上游收到一个 Chat 形状的请求，报「input is required」。
+	//
+	// embeddings 是例外：它的原生端点 /v1/embeddings 本来就不是对话端点，
+	// convert.UpstreamRequest 对非对话路径不做转换；而探测入参仍是 Chat 形状
+	// （messages），原样发过去只会被上游报「input is required」。所以这里直接把
+	// prompt 从 messages 里抽出来改写成 embeddings 的 {"model": …, "input": …}，
+	// 并走原生 /v1/embeddings。
+	if cand.UpstreamProtocol() == model.ProtocolEmbeddings {
+		embBody, err := embeddingsProbeBody(body)
+		if err != nil {
+			return nil, err
+		}
+		return s.fwd.Do(ctx, cand, "/v1/embeddings", embBody, http.Header{}, false, false)
+	}
 	return s.fwd.Do(ctx, cand, "/v1/chat/completions", body, http.Header{}, false, false)
+}
+
+// embeddingsProbeBody 把 Chat 形状的探测报文转成 embeddings 原生态的
+// {"model": …, "input": …}：从 messages 的 content（字符串，或多段文本块）里
+// 抽出 prompt，按行拼成 input。已带 input 的报文原样保留 input（只保留 model），
+// 不把 messages 传给 embeddings 端点。
+func embeddingsProbeBody(body []byte) ([]byte, error) {
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("解析 embeddings 探测报文失败: %w", err)
+	}
+	out := map[string]any{}
+	if m, ok := payload["model"].(string); ok && m != "" {
+		out["model"] = m
+	}
+	if input, ok := payload["input"]; ok {
+		out["input"] = input
+		return json.Marshal(out)
+	}
+	var parts []string
+	if messages, ok := payload["messages"].([]any); ok {
+		for _, raw := range messages {
+			msg, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			switch c := msg["content"].(type) {
+			case string:
+				if c != "" {
+					parts = append(parts, c)
+				}
+			case []any:
+				for _, block := range c {
+					if bm, ok := block.(map[string]any); ok {
+						if t, ok := bm["text"].(string); ok && t != "" {
+							parts = append(parts, t)
+						}
+					} else if s, ok := block.(string); ok && s != "" {
+						parts = append(parts, s)
+					}
+				}
+			}
+		}
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "")
+	}
+	out["input"] = strings.Join(parts, "\n")
+	return json.Marshal(out)
 }
 
 // SetProxyResolver 把「按 id 查代理配置」的能力交给转发器。
@@ -138,7 +201,8 @@ type RelayRequest struct {
 	// 2026-10-26 的破坏性重构一起移除，路由范围改由密钥的每模型渠道路由
 	// 决定 —— 那个字段连同它的解析链路一并删掉了。
 	AllowedChannels []uint
-	// RequireProtocols 限定候选渠道的出站协议（直通端点用，见 CandidateQuery）。
+	// RequireProtocols 限定候选凭据的实际出站协议（直通端点用，见 CandidateQuery）。
+	// 凭据级协议非空时覆盖渠道协议，空串跟随渠道。
 	RequireProtocols []string
 	// Direct 标记这是一次「直通」请求（图像/音频端点，2026-11 P2）：
 	// 请求体**不经过** OpenAI Chat 归一化，响应也**不经过**协议转换 ——
@@ -201,10 +265,12 @@ func (r *RelayResult) ReleaseSlot() {
 
 // AttemptTrail 是单次失败尝试的摘要。
 type AttemptTrail struct {
-	ChannelID   uint
-	ChannelName string
-	StatusCode  int
-	Error       string
+	ChannelID      uint
+	ChannelName    string
+	ChannelKeyID   uint
+	ChannelKeyName string
+	StatusCode     int
+	Error          string
 	// WaitBeforeMs 是「在这一次失败之后、换到下一个渠道之前」等待的毫秒数。
 	//
 	// 它让「上游以为在攻击他」这件事变得可见：链路里能直接读到
@@ -267,17 +333,23 @@ func (s *Service) availableModelsHint(ctx context.Context, req *RelayRequest) st
 	q := db.Table("channel_models").
 		Distinct("channel_models.public_name").
 		Joins("JOIN channels ON channels.id = channel_models.channel_id AND channels.enabled = true").
+		Joins(model.ChannelKeyJoin).
 		Where("channel_models.enabled = true")
 	if len(req.AllowedChannels) > 0 {
 		q = q.Where("channels.id IN ?", req.AllowedChannels)
+	}
+	// 诊断提示必须与路由同一套协议过滤：直通端点要求 OpenAI 兼容协议时，
+	// 只有 Anthropic 凭据的模型其实「不可用」，不能出现在可用模型列表里。
+	if len(req.RequireProtocols) > 0 {
+		q = q.Where(model.ChannelKeyProtocolSQL+" IN ?", req.RequireProtocols)
 	}
 
 	var names []string
 	if err := q.Order("channel_models.public_name").Limit(12).Pluck("channel_models.public_name", &names).Error; err != nil {
 		return ""
 	}
-	coolingTotal, coolingFallback := s.coolingCount(req)
-	return modelsHintText(names, s.brokenFallbackCount(ctx, req), coolingTotal, coolingFallback)
+	coolingTotal, _ := s.coolingCount(req)
+	return modelsHintText(names, 0, coolingTotal, 0)
 }
 
 // coolingCount 数出「能接这个模型、但此刻正在冷却」的渠道，返回 (总数, 其中兜底渠道数)。
@@ -304,41 +376,67 @@ func (s *Service) coolingCount(req *RelayRequest) (total, fallback int) {
 		return 0, 0
 	}
 	now := time.Now()
-	fallbackSet := make(map[uint]bool)
-	for _, id := range s.fallbackChannelIDs(req) {
-		fallbackSet[id] = true
+	byChannel := map[uint][]uint{}
+	for _, p := range s.coveringKeysForModel(req) {
+		byChannel[p.ChannelID] = append(byChannel[p.ChannelID], p.KeyID)
 	}
-	for _, id := range s.channelIDsForModel(req) {
+	for id, keys := range byChannel {
 		if _, cooling := s.state.InCooldown(id, now); cooling {
 			total++
-			if fallbackSet[id] {
-				fallback++
+			continue
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		allKeysCooling := true
+		for _, kid := range keys {
+			if kid == 0 {
+				allKeysCooling = false
+				break
+			}
+			if _, cooling := s.state.InKeyCooldown(kid, now); !cooling {
+				allKeysCooling = false
+				break
 			}
 		}
+		if allKeysCooling {
+			total++
+		}
 	}
-	return total, fallback
+	return total, 0
 }
 
-// fallbackChannelIDs 取「开了默认模型映射、且兜底目标匹配得上白名单」的渠道 ID。
-//
-// 条件与 Router.queryCandidates 的 fallback 分支保持一致：开关真的开着
-// （lower(btrim(...))='true'，与 Go 侧 truthyFlag 对齐）、兜底目标在同渠道
-// 启用的白名单里、渠道启用。
-func (s *Service) fallbackChannelIDs(req *RelayRequest) []uint {
+// modelKeyPair 是「能服务这个模型的一对 (渠道, 启用凭据)」。
+type modelKeyPair struct {
+	ChannelID uint
+	KeyID     uint
+}
+
+// coveringKeysForModel 列出范围内能服务该模型的所有启用凭据。
+// 与 Router.queryCandidates 同一套条件（启用渠道 + 启用白名单行 + ChannelKeyJoin
+// + 直通端点的协议过滤），诊断与路由必须看到同一批候选凭据。
+func (s *Service) coveringKeysForModel(req *RelayRequest) []modelKeyPair {
+	if s.router == nil || s.router.db == nil || req == nil {
+		return nil
+	}
 	q := s.router.db.WithContext(context.Background()).
-		Table("channels").
-		Joins("JOIN channel_models ON channel_models.channel_id = channels.id AND channel_models.enabled = true").
-		Where("channel_models.public_name = channels.extra_config->>'default_model'").
-		Where("lower(btrim(channels.extra_config->>'default_model_enabled')) = 'true'").
-		Where("channels.enabled = true")
+		Table("channel_models").
+		Select("channel_models.channel_id AS channel_id, channel_keys.id AS key_id").
+		Joins("JOIN channels ON channels.id = channel_models.channel_id AND channels.enabled = true").
+		Joins(model.ChannelKeyJoin).
+		Where("channel_models.enabled = true").
+		Where("channel_models.public_name = ?", req.PublicModel)
 	if len(req.AllowedChannels) > 0 {
 		q = q.Where("channels.id IN ?", req.AllowedChannels)
 	}
-	var ids []uint
-	if err := q.Pluck("channels.id", &ids).Error; err != nil {
+	if len(req.RequireProtocols) > 0 {
+		q = q.Where(model.ChannelKeyProtocolSQL+" IN ?", req.RequireProtocols)
+	}
+	var rows []modelKeyPair
+	if err := q.Order("channel_models.channel_id, channel_keys.priority, channel_keys.id").Find(&rows).Error; err != nil {
 		return nil
 	}
-	return ids
+	return rows
 }
 
 // channelIDsForModel 取「这个模型名在范围内、会被路由考虑到的渠道 ID」。
@@ -346,53 +444,29 @@ func (s *Service) fallbackChannelIDs(req *RelayRequest) []uint {
 // 注意这里**不能**复用 Router.Candidates：它会把冷却中的渠道直接剔掉，
 // 而本函数要回答的恰恰是「剔掉了几个」。
 func (s *Service) channelIDsForModel(req *RelayRequest) []uint {
+	if s.router == nil || s.router.db == nil || req == nil {
+		return nil
+	}
 	q := s.router.db.WithContext(context.Background()).
-		Table("channels").
-		Joins("JOIN channel_models ON channel_models.channel_id = channels.id AND channel_models.enabled = true").
-		Where("channel_models.public_name = ?", req.PublicModel).
-		Where("channels.enabled = true")
+		Table("channel_models").
+		Distinct("channel_models.channel_id").
+		Joins("JOIN channels ON channels.id = channel_models.channel_id AND channels.enabled = true").
+		Joins(model.ChannelKeyJoin).
+		Where("channel_models.enabled = true").
+		Where("channel_models.public_name = ?", req.PublicModel)
 	if len(req.AllowedChannels) > 0 {
 		q = q.Where("channels.id IN ?", req.AllowedChannels)
 	}
+	// 协议过滤与路由同一口径（凭据实际出站协议），否则诊断会把一条
+	// 「只有 Anthropic 凭据」的渠道算进直通端点的可服务渠道。
+	if len(req.RequireProtocols) > 0 {
+		q = q.Where(model.ChannelKeyProtocolSQL+" IN ?", req.RequireProtocols)
+	}
 	var ids []uint
-	if err := q.Pluck("channels.id", &ids).Error; err != nil {
+	if err := q.Order("channel_models.channel_id").Pluck("channel_models.channel_id", &ids).Error; err != nil {
 		return nil
 	}
 	return ids
-}
-
-// brokenFallbackCount 数出范围内「开了默认模型映射但不会生效」的渠道。
-//
-// 这种半残状态（开关开着、模型名没填，或填的名字不在它自己的白名单里）在
-// 请求失败时的表现与「完全没配」一模一样 —— 用户对着渠道列表看半天也找不出
-// 差在哪。保存接口会拦它，但直接改库、导入旧备份都可能留下它，
-// 所以在失败提示里点名。
-//
-// **只数「开关真的开着」的**：开关明确关掉是用户的决定，不是配置坏掉。
-// 把「关着」也算进来会变成误报，而反复误报的提示会让人开始整体忽略它。
-// 开关的判据用 lower(btrim(...)) 与 Go 侧的 truthyFlag 对齐
-// （jsonb 的 true 与字符串 "true" 取出来都是 'true'，大小写不保证）。
-func (s *Service) brokenFallbackCount(ctx context.Context, req *RelayRequest) int {
-	q := s.router.db.WithContext(ctx).
-		Table("channels").
-		Where("channels.enabled = true").
-		Where("lower(btrim(channels.extra_config->>'default_model_enabled')) = 'true'").
-		// 把「已配齐」的排除掉，剩下的就是半残的。
-		// 用 NOT EXISTS 而不是 LEFT JOIN ... IS NULL：只关心条数，
-		// EXISTS 的语义更直接，也不必担心后续加列时把 NULL 判断写漏
-		Where(`NOT EXISTS (
-			SELECT 1 FROM channel_models cm
-			WHERE cm.channel_id = channels.id AND cm.enabled = true
-			  AND cm.public_name = channels.extra_config->>'default_model'
-		)`)
-	if len(req.AllowedChannels) > 0 {
-		q = q.Where("channels.id IN ?", req.AllowedChannels)
-	}
-	var n int64
-	if err := q.Count(&n).Error; err != nil {
-		return 0
-	}
-	return int(n)
 }
 
 // modelsHintText 拼装「没有可用渠道」时的补充说明。
@@ -455,6 +529,10 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 	// 客户端看到的应该是 401，那才是值得排查的方向。
 	var lastAttempt *Attempt
 	var lastCand Candidate
+	// succeededChannel 记录本次请求最终成功承接的渠道：失败记账在 defer 的
+	// 后台 goroutine 里执行，必须知道「这个渠道后来接管成功了」，否则同渠道
+	// 先失败的凭据会把已恢复健康的渠道重新标成 degraded。
+	var succeededChannel uint
 
 	// prevHop 记录「刚失败的那一次」，供下一轮开始前的退避判定（见 backoff.go）。
 	//
@@ -473,7 +551,7 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 	// 客户端首字节前要多等 3 次 DB 往返。记账不在关键路径上：UPDATE 是
 	// 单条原子语句（无读-改-写竞态）、熔断计数自带锁；服务关停时的竞态
 	// 最多让 goroutine 里的 UPDATE 报错进日志，无其它副作用。
-	defer func() { go s.recordFailures(failures) }()
+	defer func() { go s.recordFailuresFor(failures, succeededChannel) }()
 	maxAttempts := s.opts.MaxRetries + 1
 	if maxAttempts < 1 {
 		maxAttempts = 1
@@ -546,7 +624,11 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 			}
 		}
 
-		tried = append(tried, cand.Channel.ID)
+		identity := cand.ChannelKeyID
+		if identity == 0 {
+			identity = cand.Channel.ID
+		}
+		tried = append(tried, identity)
 
 		acquired := s.state.AcquireWait(ctx, cand.Channel.ID,
 			ChannelMaxConcurrency(cand.Channel.ExtraConfig), channelSlotWait)
@@ -574,6 +656,7 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 			if ctx.Err() != nil {
 				res.Trail = append(res.Trail, AttemptTrail{
 					ChannelID: cand.Channel.ID, ChannelName: cand.Channel.Name,
+					ChannelKeyID: cand.ChannelKeyID, ChannelKeyName: cand.ChannelKeyName,
 					Error: "客户端已断开: " + err.Error(),
 				})
 				return res, ctx.Err()
@@ -583,16 +666,23 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 			// ErrRequestUnsupported 的说明）。直接返回，交给上层回 400。
 			if errors.Is(err, ErrRequestUnsupported) {
 				res.Trail = append(res.Trail, AttemptTrail{
-					ChannelID: cand.Channel.ID, ChannelName: cand.Channel.Name, Error: err.Error(),
+					ChannelID: cand.Channel.ID, ChannelName: cand.Channel.Name,
+					ChannelKeyID: cand.ChannelKeyID, ChannelKeyName: cand.ChannelKeyName,
+					Error: err.Error(),
 				})
 				return res, err
 			}
 			res.Trail = append(res.Trail, AttemptTrail{
-				ChannelID: cand.Channel.ID, ChannelName: cand.Channel.Name, Error: err.Error(),
+				ChannelID: cand.Channel.ID, ChannelName: cand.Channel.Name,
+				ChannelKeyID: cand.ChannelKeyID, ChannelKeyName: cand.ChannelKeyName,
+				Error: err.Error(),
 				Usage: attemptUsagePtr(attempt),
 			})
 			lastErr = err
-			failures = append(failures, failRecord{channelID: cand.Channel.ID, msg: err.Error()})
+			failures = append(failures, failRecord{
+				channelID: cand.Channel.ID, keyID: cand.ChannelKeyID, keyName: cand.ChannelKeyName,
+				msg: err.Error(),
+			})
 			// attempt 为 nil：网络层失败，没有上游应答可供退避判定参考
 			prevHop = hopOf(cand, nil)
 			continue
@@ -610,16 +700,18 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 			if physicalRequestError(attempt.StatusCode) {
 				res.Trail = append(res.Trail, AttemptTrail{
 					ChannelID: cand.Channel.ID, ChannelName: cand.Channel.Name,
+					ChannelKeyID: cand.ChannelKeyID, ChannelKeyName: cand.ChannelKeyName,
 					StatusCode: attempt.StatusCode, Error: summarizeErrorBody(attempt.Body),
 				})
 				res.Attempt = attempt
 				res.Candidate = cand
 				return res, nil
 			}
-			s.applyCooldown(cand.Channel.ID, attempt)
+			s.applyCooldownForKey(cand.Channel.ID, cand.ChannelKeyID, attempt)
 			msg := summarizeErrorBody(attempt.Body)
 			res.Trail = append(res.Trail, AttemptTrail{
 				ChannelID: cand.Channel.ID, ChannelName: cand.Channel.Name,
+				ChannelKeyID: cand.ChannelKeyID, ChannelKeyName: cand.ChannelKeyName,
 				StatusCode: attempt.StatusCode, Error: msg,
 				Usage: attemptUsagePtr(attempt),
 			})
@@ -627,8 +719,8 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 			// 是否「请求形状类」状态码先记下，等试完候选做共识判定；
 			// 渠道级的（401/403/429/5xx）没有共识豁免一说
 			failures = append(failures, failRecord{
-				channelID: cand.Channel.ID, msg: msg,
-				status: attempt.StatusCode, shape: requestShapeStatus[attempt.StatusCode],
+				channelID: cand.Channel.ID, keyID: cand.ChannelKeyID, keyName: cand.ChannelKeyName,
+				msg: msg, status: attempt.StatusCode, shape: requestShapeStatus[attempt.StatusCode],
 			})
 			if attempt.Stream != nil {
 				_ = attempt.Stream.Close()
@@ -644,6 +736,8 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 		// 名额**不在这里释放**：流式响应此刻只拿到了响应头，正文还在从上游读，
 		// 调用方转发结束后会调 res.ReleaseSlot()。
 		s.markChannelSuccess(cand.Channel.ID)
+		s.markKeySuccess(cand.ChannelKeyID)
+		succeededChannel = cand.Channel.ID
 		// 首包延迟记入渠道运行态（EWMA），随健康快照下发到渠道页的
 		//「运行状态」tooltip（见 limit.go 对 latency 字段的说明 —— 它不再
 		// 参与路由排序，least_latency 已随 2026-10-26 分组重构移除）。
@@ -683,32 +777,50 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 // 收到 429 后带 Retry-After 就按它退避，没带就按默认值，
 // 让后续流量自动去别的渠道，而不是把同一个上游打得更惨。
 func (s *Service) applyCooldown(channelID uint, attempt *Attempt) {
+	s.applyCooldownForKey(channelID, 0, attempt)
+}
+
+func (s *Service) applyCooldownForKey(channelID, keyID uint, attempt *Attempt) {
 	if s.state == nil || attempt == nil {
 		return
+	}
+	retryAfter := ""
+	if attempt.Headers != nil {
+		retryAfter = attempt.Headers.Get("Retry-After")
 	}
 	var wait time.Duration
 	switch {
 	case attempt.StatusCode == http.StatusTooManyRequests:
-		wait = ParseRetryAfter(attempt.Headers.Get("Retry-After"), time.Now())
+		wait = ParseRetryAfter(retryAfter, time.Now())
 		if wait <= 0 {
 			wait = defaultRateLimitCooldown
 		}
 	case attempt.StatusCode == http.StatusServiceUnavailable:
-		wait = ParseRetryAfter(attempt.Headers.Get("Retry-After"), time.Now())
+		wait = ParseRetryAfter(retryAfter, time.Now())
 		if wait <= 0 {
 			wait = defaultServerErrorCooldown
 		}
-	case attempt.StatusCode == http.StatusBadGateway || attempt.StatusCode == http.StatusGatewayTimeout:
-		wait = defaultServerErrorCooldown // 5xx 短暂退避，换渠道重试
+	case attempt.StatusCode >= 500 && attempt.StatusCode < 600:
+		// 5xx 短暂退避，换凭据/换渠道重试
+		wait = defaultServerErrorCooldown
 	case attempt.StatusCode == http.StatusUnauthorized || attempt.StatusCode == http.StatusForbidden:
-		// 密钥失效/被封属于渠道级故障：请求重发多少次结果都一样，
-		// 冷却一段时间让流量自动绕开，等运维换密钥后再自然恢复
+		// 密钥失效/被封：退避作用于这把凭据，同渠道其它凭据仍可接管
 		wait = defaultAuthErrorCooldown
 	default:
 		return
 	}
+	if keyID != 0 {
+		// 冷却只作用于具体凭据；不广播渠道级 cooldown 事件，避免界面上
+		// 把仍在为其它凭据正常服务的渠道显示成熔断。
+		if s.state.CooldownKey(keyID, wait) {
+			s.logger.Warn("渠道凭据进入冷却",
+				"channel_id", channelID, "key_id", keyID,
+				"status", attempt.StatusCode, "cooldown", wait.String())
+		}
+		return
+	}
 	// 只在「新进入冷却」时广播：冷却中的渠道反复 429 是常态，
-	// 每次都通知就是告警轰炸。Cooldown 的返回值正是为此而设
+	// 每次都通知就是告警轰炸。Cooldown 的返回值正是为此而设。
 	if s.state.Cooldown(channelID, wait) {
 		s.emit(ChannelEvent{ChannelID: channelID, Kind: "cooldown",
 			Reason: fmt.Sprintf("上游返回 %d", attempt.StatusCode), Until: time.Now().Add(wait)})
@@ -720,6 +832,8 @@ func (s *Service) applyCooldown(channelID uint, attempt *Attempt) {
 // failRecord 是一次失败尝试的记账材料。
 type failRecord struct {
 	channelID uint
+	keyID     uint
+	keyName   string
 	msg       string
 	status    int // 0 表示网络层错误
 	// shape 标记这次失败是否「请求形状类」状态码（见 requestShapeStatus），
@@ -728,22 +842,32 @@ type failRecord struct {
 }
 
 // exemptedByConsensus 判定每条失败记录是否被「多渠道共识」豁免记账：
-// 一次转发里有 >=2 个渠道报了**同一个**请求形状类状态码（比如都 400），
+// 一次转发里有 >=2 个**不同渠道**报了**同一个**请求形状类状态码（比如都 400），
 // 说明问题出在请求本身 —— 渠道是无辜的，不该被记成 degraded。
 //
-// 这是中继特有的信号：单个渠道报 400 分不清是渠道的问题还是请求的问题，
-// 但跨渠道的相同 4xx 是强证据。渠道级错误（401/403/429/5xx/网络失败，
-// 即 shape=false 的记录）永远不豁免 —— 两个渠道密钥都坏不代表第三个也坏。
+// 必须按渠道去重：同一渠道的多把凭据各报一次 400 不是「跨渠道共识」，
+// 只是同一家上游在重复同一个判断；把它算成两票会让渠道真故障时被静默豁免。
+// 渠道级错误（401/403/429/5xx/网络失败，即 shape=false 的记录）永远不豁免 ——
+// 两个渠道密钥都坏不代表第三个也坏。
 func exemptedByConsensus(failures []failRecord) []bool {
-	shapeCount := map[int]int{}
+	shapeChannels := map[int]map[uint]bool{}
 	for _, f := range failures {
 		if f.shape {
-			shapeCount[f.status]++
+			set := shapeChannels[f.status]
+			if set == nil {
+				set = map[uint]bool{}
+				shapeChannels[f.status] = set
+			}
+			set[f.channelID] = true
 		}
 	}
 	out := make([]bool, len(failures))
 	for i, f := range failures {
-		out[i] = f.shape && shapeCount[f.status] >= 2
+		if !f.shape {
+			out[i] = false
+			continue
+		}
+		out[i] = len(shapeChannels[f.status]) >= 2
 	}
 	return out
 }
@@ -751,17 +875,89 @@ func exemptedByConsensus(failures []failRecord) []bool {
 // recordFailures 在一次转发结束后统一记账（Relay 用 defer 调用）。
 // 共识豁免之外的失败逐条落库并喂给熔断计数。
 func (s *Service) recordFailures(failures []failRecord) {
+	s.recordFailuresFor(failures, 0)
+}
+
+// recordFailuresFor 与 recordFailures 同款，但知道本次请求最终成功的渠道：
+// 同渠道接管成功后（例如 key1 401、同渠道 key2 200），先前那次失败不能
+// 把渠道重新标成 degraded / 推进连击 —— 渠道此刻明明在正常服务。
+//
+// 另外把记账分成两层：
+//   - 401/403/429/5xx 且带凭据 ID 的失败归到具体凭据（keyFailStreak），
+//     不推进渠道 failStreak、不改渠道 health_status，因此全部凭据都失败
+//     也不会把整条渠道熔断（同渠道其它凭据在冷却到期后仍可接管）；
+//   - 网络层错误/请求形状类等渠道级失败按渠道去重：一次请求试遍同渠道
+//     多把凭据，也只算这条渠道的 1 次失败。
+func (s *Service) recordFailuresFor(failures []failRecord, succeededChannel uint) {
 	if len(failures) == 0 {
 		return
 	}
-	exempt := exemptedByConsensus(failures)
-	for i, f := range failures {
+	active := make([]failRecord, 0, len(failures))
+	for _, f := range failures {
+		if succeededChannel != 0 && f.channelID == succeededChannel {
+			continue
+		}
+		active = append(active, f)
+	}
+	if len(active) == 0 {
+		return
+	}
+	exempt := exemptedByConsensus(active)
+	seenChannel := make(map[uint]bool, len(active))
+	for i, f := range active {
 		if exempt[i] {
 			s.logger.Info("共识判定为请求级错误，不记渠道失败",
 				"channel_id", f.channelID, "status", f.status)
 			continue
 		}
+		if keyFailureStatus(f.status) {
+			// 凭据级失败永远不推进渠道 failStreak / health_status：即使一次请求
+			// 把所有凭据都撞失败，也只是这些凭据各自冷却，渠道本身不被熔断。
+			if f.keyID != 0 {
+				s.markKeyFailure(f.channelID, f.keyID, f.keyName, f.msg)
+			}
+			continue
+		}
+		if seenChannel[f.channelID] {
+			continue
+		}
+		seenChannel[f.channelID] = true
 		s.markChannelFailure(f.channelID, f.msg)
+	}
+}
+
+// keyFailureStatus 报告这个上游状态码是否应归因到具体渠道凭据：
+// 401/403（密钥失效或被封）、429（该凭据限流）、5xx（该凭据的上游调用异常）。
+// 与 applyCooldownForKey 的冷却范围同一口径：这些失败的退避只作用于
+// 具体凭据，同渠道其它凭据仍可接管。
+func keyFailureStatus(status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+		return true
+	}
+	return status >= 500 && status < 600
+}
+
+// markKeyFailure 记录单把渠道凭据的连续失败，并驱动凭据级温和熔断。
+// 刻意不动渠道行（health_status/last_error）与渠道 failStreak ——
+// 同渠道还有其它凭据能服务时，把渠道标成 degraded 是错误诊断。
+func (s *Service) markKeyFailure(channelID, keyID uint, keyName, msg string) {
+	if s.state == nil || keyID == 0 {
+		return
+	}
+	if s.state.NoteKeyFailure(keyID) >= failStreakThreshold {
+		if s.state.CooldownKey(keyID, autoCooldownOnStreak) {
+			s.logger.Warn("渠道凭据连续失败，自动冷却",
+				"channel_id", channelID, "key_id", keyID, "key_name", keyName,
+				"streak", failStreakThreshold, "cooldown", autoCooldownOnStreak.String())
+		}
+	}
+}
+
+// markKeySuccess 清零单把凭据的连续失败计数（成功一次即完全康复）。
+func (s *Service) markKeySuccess(keyID uint) {
+	if s.state != nil && keyID != 0 {
+		s.state.NoteKeySuccess(keyID)
 	}
 }
 

@@ -77,8 +77,8 @@ describe('moneyText', () => {
 })
 
 describe('currencyKeys 固定顺序（只用于并列兜底与列表展示）', () => {
-  it('CNY 在 USD 前，未知币种按字母排在后面', () => {
-    expect(currencyKeys({ USD: '1', CNY: '2', EUR: '3' })).toEqual(['CNY', 'USD', 'EUR'])
+  it('USD 在 CNY 前，未知币种按字母排在后面', () => {
+    expect(currencyKeys({ USD: '1', CNY: '2', EUR: '3' })).toEqual(['USD', 'CNY', 'EUR'])
   })
 
   it('空值返回空数组', () => {
@@ -120,9 +120,9 @@ describe('primaryCurrency 按折算后的价值排大字（2026-11-05 站主要�
   })
 
   it('并列 / 都为 0 / 非法值 → 固定顺序兜底，刷新之间不跳位置', () => {
-    expect(primaryCurrency({ USD: '1', CNY: '1' })).toBe('CNY')
-    expect(primaryCurrency({ CNY: '0', USD: '0' }, 7.1)).toBe('CNY')
-    expect(primaryCurrency({ USD: 'abc', CNY: 'xyz' }, 7.1)).toBe('CNY')
+    expect(primaryCurrency({ USD: '1', CNY: '1' })).toBe('USD')
+    expect(primaryCurrency({ CNY: '0', USD: '0' }, 7.1)).toBe('USD')
+    expect(primaryCurrency({ USD: 'abc', CNY: 'xyz' }, 7.1)).toBe('USD')
   })
 
   it('没有金额时返回空串（卡片显示 -- 而不是凭空造一个币种）', () => {

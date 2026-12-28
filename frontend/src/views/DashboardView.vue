@@ -61,8 +61,7 @@ type Summary = {
   total_tokens: number
   cache_hit_rate: number
   /**
-   * 金额按币种分开：{"CNY":"12.34","USD":"5.67"}。
-   * 不同币种不能相加，所以看板只分别统计，不做任何折算 —— 见 utils/money.ts
+   * 历史日志可能按原快照保留多币种；新计价统一 USD。
    */
   costs: Record<string, string>
   /**
@@ -560,12 +559,7 @@ async function load(opts: { silent?: boolean } = {}) {
 }
 
 const costCurrencies = computed(() => currencyKeys(summary.value?.costs))
-// 筛选范围把币种钉死时就用它，否则取**折算后价值大**的那个
-// （见 money.primaryCurrency：USD 先乘汇率再比，2026-11-05 站主要求）。
-//
-// 为什么需要钉死：筛到一条只记美元账的渠道时，若还按「人民币优先」，
-// 大数字会是 ¥0.0000、真实金额被塞进「另有 $…」—— 同一块卡片上，
-// 最显眼的位置显示的是一个恒为 0 的数。默认视角下同一件事由
+// 历史多币种只来自旧日志快照；新账目统一 USD。默认主币种也由 money.ts 保证 USD 优先。
 // primaryCurrency 的「折算后大者优先」负责。
 const scopeCurrency = computed(() => {
   if (channelFilter.value !== ALL) {

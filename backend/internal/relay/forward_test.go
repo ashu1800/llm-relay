@@ -108,6 +108,15 @@ func TestExemptedByConsensus(t *testing.T) {
 			{channelID: 2, status: 429},
 			{channelID: 3, status: 429},
 		}, []bool{false, false, false}},
+		{"同一渠道两把凭据都 400：不算跨渠道共识", []failRecord{
+			{channelID: 1, keyID: 11, status: 400, shape: true},
+			{channelID: 1, keyID: 12, status: 400, shape: true},
+		}, []bool{false, false}},
+		{"同渠道两把 + 另一渠道 400：算跨渠道共识", []failRecord{
+			{channelID: 1, keyID: 11, status: 400, shape: true},
+			{channelID: 1, keyID: 12, status: 400, shape: true},
+			{channelID: 2, keyID: 21, status: 400, shape: true},
+		}, []bool{true, true, true}},
 		{"两 400 一 500：只豁免 400 的", []failRecord{
 			{channelID: 1, status: 400, shape: true},
 			{channelID: 2, status: 400, shape: true},

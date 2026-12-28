@@ -14,8 +14,12 @@ import (
 	"llm-relay/internal/relay"
 )
 
-// per1M 是单价的计价单位：每 100 万 token 的价格（币种跟着渠道走，见 Price.Currency）。
-var per1M = decimal.NewFromInt(1000000)
+var (
+	builtinCatalogOnce sync.Once
+	builtinCatalog     *Catalog
+	// per1M 是每 100 万 token 的计价单位，价格统一为美元。
+	per1M = decimal.NewFromInt(1000000)
+)
 
 // Price 是某一时刻对「某渠道的某个模型」生效的单价。
 type Price struct {
@@ -132,6 +136,7 @@ func (p Price) Snapshot(at time.Time) model.JSONMap {
 	return model.JSONMap{
 		// model_key 保留原键名：历史日志的解析与界面展示都按它取值，
 		// 换名字只会让新旧日志长得不一样
+		"priced":             p.Priced,
 		"model_key":          p.ModelName,
 		"channel_id":         p.ChannelID,
 		"currency":           p.Currency,
@@ -156,26 +161,17 @@ func (p Price) Snapshot(at time.Time) model.JSONMap {
 	}
 }
 
-// Engine 负责把「渠道 + 模型名 + 时刻」解析成单价，带进程内缓存。
-//
-// 缓存整张 model_prices（几十到几百行）而不是按需查库：计费发生在每次请求
-// 结束时，那时候再查一次库等于给转发链路加一跳。价格改了由调用方 Invalidate。
-//
-// 2026-10-27 起单价是**模型级**的（model.ModelPrice），渠道只提供币种与
-// 倍率。缓存因此拆成两张表的内容：模型价 → 按模型名查；币种/倍率/时段规则
-// → 按「渠道 × 模型」查（它们仍在 channel_models 上）。
+// Engine 负责把「渠道 + 模型名 + 时刻」解析成单价，基准价来自编译期内嵌目录。
+// 渠道只提供模型白名单、倍率与时段规则；不再参与币种选择或价格维护。
 type Engine struct {
-	db    *gorm.DB
-	ttl   time.Duration
-	mu    sync.RWMutex
-	cache map[string]model.ModelPrice
+	db      *gorm.DB
+	ttl     time.Duration
+	mu      sync.RWMutex
+	catalog *Catalog
 	// rows 是白名单行：提供倍率、时段规则与「这条模型在该渠道是否启用」。
-	// 单价不再从这里取 —— 那部分已经搬到 model_prices。
-	rows map[string]model.ChannelModel
-	// currencies 是「渠道 ID -> 记账币种」。金额带币种，算价时就要用到它。
-	currencies map[uint]string
-	loadedAt   time.Time
-	lastErr    error
+	rows     map[string]model.ChannelModel
+	loadedAt time.Time
+	lastErr  error
 }
 
 // cacheKey 拼出缓存键。用 NUL 分隔而不是 ":" 或 "-"：
@@ -190,11 +186,10 @@ func NewEngine(db *gorm.DB, ttl time.Duration) *Engine {
 		ttl = 5 * time.Minute
 	}
 	return &Engine{
-		db:         db,
-		ttl:        ttl,
-		cache:      map[string]model.ModelPrice{},
-		rows:       map[string]model.ChannelModel{},
-		currencies: map[uint]string{},
+		db:      db,
+		ttl:     ttl,
+		catalog: BuiltinCatalog(),
+		rows:    map[string]model.ChannelModel{},
 	}
 }
 
@@ -205,35 +200,13 @@ func (e *Engine) Invalidate() {
 	e.mu.Unlock()
 }
 
-// CurrencyOf 返回某个渠道的记账币种。
-//
-// 与 Resolve 分开是因为「这笔账是哪个币种」和「这个模型配没配价」是两件事：
-// 没配价的调用金额是 0，但币种仍要如实记下来，否则同一页日志里会出现
-// 「有的行有币种、有的行空着」，只能靠人猜。
-func (e *Engine) CurrencyOf(ctx context.Context, channelID uint) string {
-	if channelID == 0 {
-		return model.CurrencyUSD
-	}
-	e.refresh(ctx)
-
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	if c := e.currencies[channelID]; c != "" {
-		return c
-	}
+// CurrencyOf 始终返回 USD。渠道币种只为旧数据兼容保留，不再参与计价。
+func (e *Engine) CurrencyOf(_ context.Context, _ uint) string {
 	return model.CurrencyUSD
 }
 
 // Resolve 解析「某个渠道的某个模型」在 at 时刻的单价。
-// 第二个返回值表示这条白名单记录存在、且该模型**在所属渠道的币种下**配了价。
-//
-// 取价顺序（2026-10-27 模型级定价）：
-//  1. 白名单行必须存在且启用 —— 没上白名单的模型不该计费；
-//  2. 单价按**模型名**从 model_prices 取，再按渠道币种选美元或人民币那一档；
-//  3. 倍率仍来自白名单行（时段规则优先，其次固定倍率）。
-//
-// 不明码标价时返回 false，调用方据此把费用记成 0 —— 这也是为什么渠道列表
-// 仍要提示「未配价的模型」：漏配的后果在账面上看不出异常。
+// 白名单行必须启用；基准价只从内置 USD 目录按精确名或同族日期名匹配，最后乘渠道倍率。
 func (e *Engine) Resolve(ctx context.Context, channelID uint, modelName string, at time.Time) (Price, bool) {
 	key := strings.TrimSpace(modelName)
 	if key == "" || channelID == 0 {
@@ -249,29 +222,9 @@ func (e *Engine) Resolve(ctx context.Context, channelID uint, modelName string, 
 		return Price{}, false
 	}
 
-	// 币种先定下来：它决定取哪一档单价，也决定这条模型到底「有没有配价」
-	currency := e.currencies[channelID]
-	if currency == "" {
-		// 加列之前的老库或渠道被手工改坏时兜底，不让金额挂到空币种上
-		currency = model.CurrencyUSD
-	}
-
-	row, priced := e.cache[base.PublicName]
-	var unit model.PriceSet
-	if priced {
-		unit = row.PriceFor(currency)
-	}
-	// 该币种全部档位（token 四档 + 三个非 token 维度）全 0 = 这个模型没配价。
-	// 与「配成 0 元」在账面等价，但语义不同：前者会让整笔费用记 0 且不标价，
-	// 后者同样是 0。两者都记 0，所以这里只要求「有白名单行」即可继续 ——
-	// 未配价时金额自然是 0（见下面 Price.Cost），但倍率与快照仍有意义。
-	if !priced || unit.IsZero() {
-		// 没有价格也没有倍率：如实说「没价」，不让调用方以为这里有账可看
-		if base.Multiplier <= 1 && len(base.PeakRules) == 0 {
-			return Price{}, false
-		}
-	}
-
+	entry, priced := e.catalog.MatchForBilling(base.PublicName)
+	unit := priceSetFromCatalog(entry)
+	// 找到启用的模型行就保留快照；目录缺价与渠道倍率无关，由 Priced 明示。
 	// 时段规则优先，其次固定倍率。
 	//
 	// 这里刻意不把两者相乘：用户的心智是「这个时段按 2 倍算」，
@@ -290,15 +243,9 @@ func (e *Engine) Resolve(ctx context.Context, channelID uint, modelName string, 
 	dec := decimal.NewFromFloat(m)
 
 	return Price{
-		ChannelID: channelID,
-		ModelName: base.PublicName,
-		// 币种跟着渠道走：人民币渠道取人民币那一档单价。
-		//
-		// 这里曾经写死 USD，理由是「全站金额都按美元展示，留个能改的字段
-		// 只会让人以为能改」—— 那在当时是对的（那时确实只有美元一种口径），
-		// 现在上游有人民币账单，写死就变成了「把人民币数字标成美元」。
-		// 换算仍然不做：币种只用来分别展示、分别统计（见 model/currency.go）。
-		Currency:        currency,
+		ChannelID:       channelID,
+		ModelName:       base.PublicName,
+		Currency:        model.CurrencyUSD,
 		InputPer1M:      unit.InputPer1M.Mul(dec),
 		OutputPer1M:     unit.OutputPer1M.Mul(dec),
 		CacheReadPer1M:  unit.CacheReadPer1M.Mul(dec),
@@ -317,7 +264,7 @@ func (e *Engine) Resolve(ctx context.Context, channelID uint, modelName string, 
 	}, true
 }
 
-// refresh 在缓存过期时重新载入价格。
+// refresh 在缓存过期时重新载入启用中的白名单条目。价格目录是不可变的内置快照。
 func (e *Engine) refresh(ctx context.Context) {
 	e.mu.RLock()
 	fresh := time.Since(e.loadedAt) < e.ttl && e.loadedAt != (time.Time{})
@@ -326,24 +273,11 @@ func (e *Engine) refresh(ctx context.Context) {
 		return
 	}
 
-	// 只取启用的白名单条目：模型停用之后它就不该再参与计费，
-	// 否则日志里会给一个根本没转发的模型算钱
 	var rows []model.ChannelModel
 	err := e.db.WithContext(ctx).Where("enabled = ?", true).Find(&rows).Error
 
-	// 单价按模型名存（model_prices），币种按渠道存，三张表在同一次刷新里读回来
-	var prices []model.ModelPrice
-	errPrice := e.db.WithContext(ctx).Find(&prices).Error
-
-	var chans []struct {
-		ID       uint
-		Currency string
-	}
-	errCurrency := e.db.WithContext(ctx).Model(&model.Channel{}).Select("id, currency").Find(&chans).Error
-
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	// 双检：并发刷新时以先到者为准
 	if time.Since(e.loadedAt) < e.ttl && e.loadedAt != (time.Time{}) {
 		return
 	}
@@ -351,38 +285,73 @@ func (e *Engine) refresh(ctx context.Context) {
 		e.lastErr = err
 		return
 	}
-	cache := make(map[string]model.ModelPrice, len(prices))
-	for _, p := range prices {
-		cache[p.ModelName] = p
-	}
-	e.cache = cache
-
 	rowMap := make(map[string]model.ChannelModel, len(rows))
 	for _, r := range rows {
 		rowMap[cacheKey(r.ChannelID, r.PublicName)] = r
 	}
 	e.rows = rowMap
-
-	// 价格表读不回来是硬错误（会把所有模型记成 0 元），必须记下来
-	if errPrice != nil {
-		e.lastErr = errPrice
-	}
-	if errCurrency == nil {
-		currencies := make(map[uint]string, len(chans))
-		for _, ch := range chans {
-			currencies[ch.ID] = ch.Currency
-		}
-		e.currencies = currencies
-	} else if errPrice == nil {
-		// 币种读不回来会影响「取哪一档单价」，比丢金额轻一些，但也不能一声不吭：
-		// 系统页会显示这个错误
-		e.lastErr = errCurrency
-	}
 	e.loadedAt = time.Now()
-	if errPrice == nil && errCurrency == nil {
-		e.lastErr = nil
+	e.lastErr = nil
+}
+
+// priceSetFromCatalog 将目录内的美元单价转为精确 decimal 计价值。
+func priceSetFromCatalog(e CatalogEntry) model.PriceSet {
+	toDecimal := func(v float64) decimal.Decimal {
+		if v <= 0 {
+			return decimal.Zero
+		}
+		return decimal.NewFromFloat(v)
+	}
+	return model.PriceSet{
+		InputPer1M: toDecimal(e.InputPer1M), OutputPer1M: toDecimal(e.OutputPer1M),
+		CacheReadPer1M: toDecimal(e.CacheReadPer1M), CacheWritePer1M: toDecimal(e.CacheWritePer1M),
+		PerImage: toDecimal(e.PerImage), PerSecond: toDecimal(e.PerSecond), PerCharacter: toDecimal(e.PerCharacter),
 	}
 }
+
+// BuiltinCatalog 返回进程内只读的内置价格目录，首次调用时解析并缓存。
+func BuiltinCatalog() *Catalog {
+	builtinCatalogOnce.Do(func() {
+		var err error
+		builtinCatalog, err = ParseLiteLLMRaw(embeddedCatalogRaw)
+		if err != nil {
+			panic("内置价格目录解析失败: " + err.Error())
+		}
+	})
+	return builtinCatalog
+}
+
+// MatchChannel 按渠道白名单对外名查找可信的内置价格。
+func (c *Catalog) MatchChannel(row model.ChannelModel) (CatalogHit, bool) {
+	entry, ok := c.MatchForBilling(row.PublicName)
+	if !ok {
+		return CatalogHit{}, false
+	}
+	return CatalogHit{Key: row.PublicName, Entry: entry, Score: 0}, true
+}
+
+// PriceCount 返回包含有效价格的目录条目数。
+func (c *Catalog) PriceCount() int {
+	n := 0
+	for _, entry := range c.Entries {
+		if entry.HasPrice() {
+			n++
+		}
+	}
+	return n
+}
+
+// BuiltinPriceCount 返回带有有效价格的内置目录条目数。
+func (e *Engine) BuiltinPriceCount() int { return BuiltinCatalog().PriceCount() }
+
+// HasBuiltinPrice 报告模型名能否安全匹配到内置目录价格。
+func (e *Engine) HasBuiltinPrice(name string) bool {
+	_, ok := BuiltinCatalog().MatchForBilling(name)
+	return ok
+}
+
+// BuiltinCatalog 返回不可变内置价格快照，供只读管理接口使用。
+func (e *Engine) BuiltinCatalog() *Catalog { return BuiltinCatalog() }
 
 // LastError 返回最近一次加载定价表的错误，供系统页展示。
 func (e *Engine) LastError() error {

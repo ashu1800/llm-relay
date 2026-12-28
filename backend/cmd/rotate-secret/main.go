@@ -4,6 +4,9 @@
 // 直接换掉 RELAY_SECRET 会让所有已存库的密钥解不开，表现为渠道全部认证失败——
 // 而密钥原文只在上游方手里，用户未必还留着，等于把已有配置弄丢。
 //
+// 只处理 channel_keys 表：channels 上的旧密钥列仅供数据库迁移读取，
+// 迁移后已经清空，不参与轮换。
+//
 // 用法：
 //
 //	RELAY_SECRET=<新密钥> OLD_SECRET=<旧密钥> DB_... go run ./cmd/rotate-secret
@@ -108,62 +111,83 @@ func main() {
 		fatal("连接数据库失败: %v", err)
 	}
 
-	var channels []model.Channel
-	if err := db.Order("id").Find(&channels).Error; err != nil {
-		fatal("读取渠道失败: %v", err)
-	}
-	if len(channels) == 0 {
-		fmt.Println("没有渠道需要处理")
-		return
+	var keys []model.ChannelKey
+	if err := db.Order("id").Find(&keys).Error; err != nil {
+		fatal("读取渠道凭据失败: %v", err)
 	}
 
-	var okCount, emptyCount, failCount int
-	for _, ch := range channels {
-		if ch.APIKeyEnc == "" {
-			fmt.Printf("  [跳过] %-20s 未设置密钥\n", ch.Name)
-			emptyCount++
-			continue
-		}
-		plain, err := oldCipher.Decrypt(ch.APIKeyEnc)
-		if err != nil {
-			fmt.Printf("  [失败] %-20s 旧主密钥解不开: %v\n", ch.Name, err)
-			failCount++
-			continue
-		}
-		// 用新密钥重新加密前先验证能解回来，避免写进坏数据
-		reEnc, err := newCipher.Encrypt(plain)
-		if err != nil {
-			fmt.Printf("  [失败] %-20s 重新加密失败: %v\n", ch.Name, err)
-			failCount++
-			continue
-		}
-		if back, err := newCipher.Decrypt(reEnc); err != nil || back != plain {
-			fmt.Printf("  [失败] %-20s 回读校验不一致，已跳过\n", ch.Name)
-			failCount++
-			continue
-		}
-		if *dryRun {
-			fmt.Printf("  [可迁移] %-20s 密文 %d -> %d 字节\n", ch.Name, len(ch.APIKeyEnc), len(reEnc))
-			okCount++
-			continue
-		}
-		if err := db.Model(&model.Channel{}).Where("id = ?", ch.ID).
-			Update("api_key_enc", reEnc).Error; err != nil {
-			fmt.Printf("  [失败] %-20s 写库失败: %v\n", ch.Name, err)
-			failCount++
-			continue
-		}
-		fmt.Printf("  [已迁移] %-20s\n", ch.Name)
-		okCount++
+	rotated, emptyCount, failures, err := migrateChannelKeySecrets(db, keys, oldCipher, newCipher, *dryRun)
+	for _, msg := range failures {
+		fmt.Println(msg)
 	}
-
-	fmt.Printf("\n合计：成功 %d，未设置 %d，失败 %d\n", okCount, emptyCount, failCount)
-	if *dryRun {
-		fmt.Println("（dry-run，未写入任何改动）")
+	if err != nil {
+		fatal("轮换写入失败（事务已回滚，未改动任何凭据）: %v", err)
 	}
-	if failCount > 0 {
+	if len(failures) > 0 {
+		fmt.Printf("共 %d 条凭据无法轮换；为保证原子性未写入任何改动\n", len(failures))
 		os.Exit(1)
 	}
+	if *dryRun {
+		fmt.Printf("可迁移 %d 条渠道凭据，未设置 %d 条（dry-run，未写入任何改动）\n", rotated, emptyCount)
+		return
+	}
+	fmt.Printf("已迁移 %d 条渠道凭据，未设置 %d 条\n", rotated, emptyCount)
+}
+
+// migrateChannelKeySecrets 规划并原子地轮换渠道凭据密文。
+//
+// 先对全部凭据完成「旧密钥解密 → 新密钥重加密 → 再解回校验」，任何一条
+// 失败就整体放弃、一条都不写；全部通过后把更新放进同一个数据库事务。
+// 不这样做的话，中途失败会留下「一部分旧密文、一部分新密文」的半截库：
+// 换回旧密钥解不开已轮换的，用新密钥解不开还没轮换的，两条路都走不通。
+func migrateChannelKeySecrets(db *gorm.DB, keys []model.ChannelKey,
+	oldCipher, newCipher *secure.Cipher, dryRun bool) (rotated int, empty int, failures []string, err error) {
+	type update struct {
+		id  uint
+		enc string
+	}
+	updates := make([]update, 0, len(keys))
+	for _, key := range keys {
+		if key.APIKeyEnc == "" {
+			empty++
+			continue
+		}
+		plain, derr := oldCipher.Decrypt(key.APIKeyEnc)
+		if derr != nil {
+			failures = append(failures, fmt.Sprintf("  [失败] 渠道凭据 #%d 旧主密钥解不开: %v", key.ID, derr))
+			continue
+		}
+		reEnc, eerr := newCipher.Encrypt(plain)
+		if eerr != nil {
+			failures = append(failures, fmt.Sprintf("  [失败] 渠道凭据 #%d 重新加密失败: %v", key.ID, eerr))
+			continue
+		}
+		if back, berr := newCipher.Decrypt(reEnc); berr != nil || back != plain {
+			failures = append(failures, fmt.Sprintf("  [失败] 渠道凭据 #%d 回读校验不一致，已跳过", key.ID))
+			continue
+		}
+		updates = append(updates, update{id: key.ID, enc: reEnc})
+	}
+	if len(failures) > 0 {
+		// 有任何一条失败都不写：先在内存里把全部产物准备好，保证全有或全无。
+		return 0, empty, failures, nil
+	}
+	if dryRun || len(updates) == 0 {
+		return len(updates), empty, nil, nil
+	}
+	err = db.Transaction(func(tx *gorm.DB) error {
+		for _, u := range updates {
+			if err := tx.Model(&model.ChannelKey{}).Where("id = ?", u.id).
+				Update("api_key_enc", u.enc).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, empty, nil, err
+	}
+	return len(updates), empty, nil, nil
 }
 
 func fatal(format string, args ...any) {

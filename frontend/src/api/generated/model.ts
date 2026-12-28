@@ -178,7 +178,7 @@ export const PayloadStoreErrors = "errors";
  */
 export const PayloadStoreNone = "none";
 /**
- * Channel 上游渠道。APIKeyEnc 存放 AES-GCM 密文，不随 JSON 输出。
+ * Channel 上游渠道。旧 APIKeyEnc 仅供迁移，运行时凭据由 ChannelKey 保存。
  * 两条约定：
  *   - 渠道自己声明能跑哪些模型（ChannelModel = 对外名 → 上游名的白名单与映射），
  *     不依赖任何「模型目录」表；
@@ -192,12 +192,7 @@ export interface Channel {
   base_url: string;
   api_key_hint: string;
   /**
-   * Currency 是这家上游给用户开账单用的币种（见 model.NormalizeCurrency）。
-   * 价格、日志金额、看板金额都按它计量 —— 同一个模型名在人民币渠道与
-   * 美元渠道上本来就是两笔不同的钱，不能合成一个数。
-   * default:USD 是给已有数据兜底：加这一列之前，全站金额都按美元口径
-   * 录入与展示，老行保持 USD 才是它们本来的语义；新渠道用什么币种由
-   * 用户在渠道表单里显式选择。
+   * Currency 仅保留旧库兼容性，实时计价固定为 USD，历史日志按各自快照解释。
    */
   currency: string;
   /**
@@ -229,10 +224,31 @@ export interface Channel {
   updated_at: string;
 }
 /**
+ * ChannelKey 是渠道下的一份上游凭据。Models 为空表示支持该渠道全部模型；
+ * 非空时仅支持列出的渠道模型对外名。
+ */
+export interface ChannelKey {
+  /**
+   * Protocol 为空时动态跟随渠道的出站协议。
+   */
+  protocol: string;
+  id: number /* uint */;
+  channel_id: number /* uint */;
+  name: string;
+  api_key_hint: string;
+  enabled: boolean;
+  priority: number /* int */;
+  models: StringList;
+  created_at: string;
+  updated_at: string;
+}
+/**
  * ChannelModel 是渠道的模型白名单条目，同时承担模型映射：
  * 客户端请求 PublicName，转发时替换成 UpstreamName（留空则同名）。
  * 对外模型目录不再单独维护一张表：/v1/models 与路由都直接看这里的白名单，
  * 避免出现「模型建好了但没绑渠道」这种两边对不上的状态。
+ * channelKeyName 的唯一索引是渠道内唯一，而不是全局唯一。
+ * GORM 的 uniqueIndex 标签需在两个字段上使用同一个名称。
  */
 export interface ChannelModel {
   id: number /* uint */;
@@ -271,17 +287,8 @@ export interface ChannelModel {
    */
   peak_rules: JSONList;
   /**
-   * SupportedEfforts 是这一个模型**对外声明**支持的思考档位
-   * （off/auto/minimal/low/medium/high/xhigh/max，见 convert 的词表）。
-   * 为什么挂在白名单行而不是另建一张能力表：同一个模型名在不同渠道背后可能是
-   * 不同上游（官网直连 vs 中转站），支持的档位本来就该跟着渠道走 —— 与价格
-   * 挂在白名单行是同一条理由。空 = 没配，/v1/models 回落到按渠道协议
-   * 推导的那份（见 relay.SupportedEfforts）。
-   * 不给列默认值：加这一列时已有数据的表里全是存量行，AutoMigrate 会建成
-   * 可空 jsonb 列（有默认值的 NOT NULL 列在升级时另有一堆坑，见 CLAUDE.md）。
-   * 于是这个字段有三种「空」的形态：存量行的 NULL、写入路径的空数组
-   * （StringList.Value 把 nil 写成 []）、以及显式传 []。读侧三者一视同仁
-   * （见 relay.SupportedEfforts），写入侧统一归一成 nil。
+   * SupportedEfforts is retained for legacy database and backup compatibility;
+   * runtime model capabilities come from the built-in catalog.
    */
   supported_efforts: StringList;
   created_at: string;
@@ -348,7 +355,7 @@ export const ProxyProtocolHTTPS = "https";
  * 为什么不只存哈希：那是最安全的做法，但用户一旦丢了明文就只能重建密钥 ——
  * 而「回看一眼自己发出去的密钥」是本地自用工具里最常见的需求，
  * 每次都要重建会逼着人把明文记在别处，反而更不安全。
- * 与渠道密钥（Channel.APIKeyEnc）用同一套加密与同一条原则：
+ * 与渠道密钥（ChannelKey.APIKeyEnc）用同一套加密与同一条原则：
  * 密文不随列表接口下发，只有显式查看时才解密，且带 json:"-" 防止误泄漏。
  */
 export interface APIKey {
@@ -571,10 +578,8 @@ export interface ClientAlias {
  * 理由让「我想给 gpt-5 定个价」变成「我得在每条渠道里各填一遍」，而站主
  * 关心的是「这个模型卖多少钱」，渠道差异用**倍率**表达就够了 —— 倍率留在
  * 渠道上（ChannelModel.Multiplier），单价收到这里。
- * 同一行同时持有美元与人民币两套单价（USDInputPer1M / RMBInputPer1M …）：
- * 记账时按**所属渠道的币种**取对应那一档（见 pricing.Engine.Resolve）。
- * 两个币种都填、互不换算 —— 换算需要一个汇率，而汇率是会变的，
- * 把它写进记账路径等于给历史账目埋一颗会漂移的雷。
+ * 运行时计价已改为读取随版本发布的内置 USD 目录；下方 USD/RMB 字段仅为旧数据库、
+ * 备份和历史兼容保留，不再参与实时取价，也不由管理台维护。
  */
 export interface ModelPrice {
   id: number /* uint */;

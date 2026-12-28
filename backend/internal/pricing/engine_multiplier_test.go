@@ -10,26 +10,14 @@ import (
 	"llm-relay/internal/model"
 )
 
-// seed 往 Engine 里塞一条「渠道白名单行 + 模型价」，并让缓存处于「新鲜」状态。
-//
-// 为什么直接操作内部字段而不建 *gorm.DB：refresh 的判据是
-// `time.Since(loadedAt) < ttl && loadedAt != 零值`（engine.go），
-// 把 loadedAt 设成当前时刻后它立刻返回，整条 Resolve 路径不碰数据库 ——
-// 为一条精度断言起一套 PG 不划算。
-//
-// 2026-10-27 起单价挂在模型级（e.cache 按模型名，单位是 model.ModelPrice），
-// 倍率仍挂在白名单行上（e.rows 按「渠道+模型」），所以两个都要塞。
-func seed(e *Engine, channelID uint, name string, cm model.ChannelModel, in, out decimal.Decimal, currency string) {
+// seed 往 Engine 里塞一条白名单行和测试用内置目录项，并让缓存处于「新鲜」状态。
+func seed(e *Engine, channelID uint, name string, cm model.ChannelModel, in, out decimal.Decimal, _ string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	cm.ChannelID = channelID
 	cm.PublicName = name
 	e.rows[cacheKey(channelID, name)] = cm
-	e.cache[name] = model.ModelPrice{
-		ModelName:     name,
-		USDInputPer1M: in, USDOutputPer1M: out,
-	}
-	e.currencies[channelID] = currency
+	e.catalog = &Catalog{Entries: map[string]CatalogEntry{name: {InputPer1M: in.InexactFloat64(), OutputPer1M: out.InexactFloat64()}}}
 	e.loadedAt = time.Now()
 }
 
@@ -132,5 +120,17 @@ func TestFourDecimalMultiplierInPeakRule(t *testing.T) {
 	}
 	if p.Source != MultiplierSourcePeak {
 		t.Errorf("倍率来源应为 peak，实际 %s", p.Source)
+	}
+}
+
+func TestUnpricedSnapshotIndependentOfMultiplier(t *testing.T) {
+	for _, mult := range []float64{0, 0.1875, 1, 2} {
+		e := NewEngine(nil, time.Minute)
+		seed(e, 1, "unknown", model.ChannelModel{Enabled: true, Multiplier: mult}, decimal.Zero, decimal.Zero, model.CurrencyUSD)
+		delete(e.catalog.Entries, "unknown")
+		p, ok := e.Resolve(context.Background(), 1, "unknown", time.Now())
+		if !ok || p.Priced || p.Snapshot(time.Now())["priced"] != false {
+			t.Errorf("倍率 %v 时缺价模型必须保留未定价快照", mult)
+		}
 	}
 }

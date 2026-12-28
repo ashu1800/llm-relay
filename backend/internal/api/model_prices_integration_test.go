@@ -83,12 +83,8 @@ func TestChannelCurrencyMappingByAlias(t *testing.T) {
 	}
 }
 
-// 写入 → 读出 → 计价：三个币种渠道取到各自那一档单价。
-//
-// 这条是「同一模型同时有美元价和人民币价」需求的端到端断言：
-// 人民币渠道**必须**拿到人民币那一档，取错档的表现是
-// 「人民币渠道按美元数字记账」，账面上完全看不出异常。
-func TestPricingResolvesPerChannelCurrency(t *testing.T) {
+// 旧库的人民币渠道和手工价格不能改变新请求的内置美元价。
+func TestPricingIgnoresLegacyPricesAndCurrency(t *testing.T) {
 	db := openPricingTestDB(t)
 
 	usd := model.Channel{Name: "itest-usd", BaseURL: "http://x", Currency: model.CurrencyUSD, Enabled: true}
@@ -100,26 +96,15 @@ func TestPricingResolvesPerChannelCurrency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const modelName = "itest-model"
+	const modelName = "gpt-4o-mini"
 	for _, chID := range []uint{usd.ID, cny.ID} {
+		defer db.Where("channel_id = ?", chID).Delete(&model.ChannelModel{})
 		row := model.ChannelModel{
-			ChannelID: chID, PublicName: modelName, UpstreamName: modelName, Enabled: true,
+			ChannelID: chID, PublicName: modelName, UpstreamName: "itest-upstream", Enabled: true,
 		}
 		if err := db.Create(&row).Error; err != nil {
 			t.Fatal(err)
 		}
-	}
-
-	// 走生产用的那条 upsert（model.UpsertModelPrice）：列名写错会在这里暴露。
-	// 以前这里手抄了一份「形状相同」的 SQL —— 手抄的那份若写错，测试自己先挂，
-	// 反而验证不到生产路径。
-	mp := model.ModelPrice{
-		ModelName:     modelName,
-		USDInputPer1M: mustDec("1"), USDOutputPer1M: mustDec("10"),
-		RMBInputPer1M: mustDec("7"), RMBOutputPer1M: mustDec("70"),
-	}
-	if err := model.UpsertModelPrice(db, mp); err != nil {
-		t.Fatalf("upsert 失败（列名可能与实体标签不一致）: %v", err)
 	}
 
 	// 计价引擎
@@ -130,7 +115,7 @@ func TestPricingResolvesPerChannelCurrency(t *testing.T) {
 	if !ok {
 		t.Fatal("美元渠道应能解析出价格")
 	}
-	if !pUSD.Priced || pUSD.Currency != model.CurrencyUSD || pUSD.InputPer1M.String() != "1" {
+	if !pUSD.Priced || pUSD.Currency != model.CurrencyUSD || pUSD.InputPer1M.String() != "0.15" {
 		t.Errorf("美元渠道取价错误: priced=%v currency=%s input=%s", pUSD.Priced, pUSD.Currency, pUSD.InputPer1M)
 	}
 
@@ -138,8 +123,8 @@ func TestPricingResolvesPerChannelCurrency(t *testing.T) {
 	if !ok {
 		t.Fatal("人民币渠道应能解析出价格")
 	}
-	if !pCNY.Priced || pCNY.Currency != model.CurrencyCNY || pCNY.InputPer1M.String() != "7" {
-		t.Errorf("人民币渠道取价错误（应取人民币那一档）: priced=%v currency=%s input=%s",
+	if !pCNY.Priced || pCNY.Currency != model.CurrencyUSD || !pCNY.InputPer1M.Equal(pUSD.InputPer1M) {
+		t.Errorf("旧人民币渠道未按内置美元价计费: priced=%v currency=%s input=%s",
 			pCNY.Priced, pCNY.Currency, pCNY.InputPer1M)
 	}
 }
@@ -152,26 +137,21 @@ func TestChannelMultiplierStillApplies(t *testing.T) {
 	if err := db.Create(&ch).Error; err != nil {
 		t.Fatal(err)
 	}
-	const modelName = "itest-mult"
+	const modelName = "gpt-4o-mini"
 	if err := db.Create(&model.ChannelModel{
-		ChannelID: ch.ID, PublicName: modelName, UpstreamName: modelName, Enabled: true, Multiplier: 2,
+		ChannelID: ch.ID, PublicName: modelName, UpstreamName: "itest-upstream", Enabled: true, Multiplier: 2,
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Create(&model.ModelPrice{
-		ModelName: modelName, USDInputPer1M: mustDec("1"), USDOutputPer1M: mustDec("2"),
-	}).Error; err != nil {
-		t.Fatal(err)
-	}
-
+	defer db.Where("channel_id = ?", ch.ID).Delete(&model.ChannelModel{})
 	eng := pricing.NewEngine(db, time.Millisecond)
 	p, ok := eng.Resolve(context.Background(), ch.ID, modelName, time.Now())
 	if !ok {
 		t.Fatal("应能解析出价格")
 	}
-	// 1 × 2 = 2：倍率生效
-	if p.InputPer1M.String() != "2" {
-		t.Errorf("渠道倍率 ×2 应从单价 1 得到 2，实际 %s", p.InputPer1M)
+	// 0.15 × 2 = 0.30：倍率生效
+	if p.InputPer1M.String() != "0.3" {
+		t.Errorf("渠道倍率 ×2 应从单价 0.15 得到 0.3，实际 %s", p.InputPer1M)
 	}
 	if p.Source != pricing.MultiplierSourceFixed {
 		t.Errorf("倍率来源应为 fixed，实际 %s", p.Source)

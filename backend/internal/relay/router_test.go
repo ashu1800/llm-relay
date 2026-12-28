@@ -105,87 +105,16 @@ func TestSortCandidatesKeyOrderWithinAvailabilityTier(t *testing.T) {
 	}
 }
 
-// fbCand 造一个候选，指定渠道 ID 与是否为兜底（默认可用）。
-func fbCand(id uint, fallback bool) Candidate {
-	return Candidate{
-		Channel:   model.Channel{ID: id},
-		Available: true,
-		Fallback:  fallback,
+func TestSortCandidatesKeepsKeyPriorityWithinChannel(t *testing.T) {
+	cs := cands(1, 1, 2, 2)
+	for i, id := range []uint{9, 1, 8, 2} {
+		cs[i].ChannelKeyID = id
 	}
-}
-
-// 兜底候选永远排在精确命中之后。
-//
-// 这是「白名单精确命中优先」的实现点，而且必须压过 Available/Saturated ——
-// 一条当前不可用（不在可用时段内、或已饱和）的精确渠道，也绝不能被可用的
-// 兜底渠道插到前面去。否则请求会先撞兜底，把本该精确承接流量的渠道让过去，
-// 「精确优先」就成了空话。
-//
-// 这条用例故意把最容易被插队的组合摆出来：精确的那条不可用，兜底的那条可用。
-func TestSortCandidatesFallbackAlwaysLast(t *testing.T) {
-	precise := fbCand(10, false)
-	precise.Available = false // 精确但当前不可用
-	cs := []Candidate{
-		precise,
-		fbCand(20, true),
-		fbCand(30, true),
-	}
-	sortCandidates(cs, []uint{10, 20, 30})
-	if got := ids(cs); !equalIDs(got, []uint{10, 20, 30}) {
-		t.Fatalf("精确候选必须排在兜底之前（哪怕它当前不可用），实际 %v", got)
-	}
-}
-
-// 兜底段内部仍要按可用性排序。
-//
-// 拆段之后容易忘记给兜底段保留 Available/Saturated 的次级序，
-// 于是「超出可用时段」的兜底渠道会排在「此刻可用」的兜底渠道前面 ——
-// 请求先撞一条明知道用不了的渠道。
-func TestSortCandidatesFallbackSegmentKeepsAvailabilityOrder(t *testing.T) {
-	unavailable := fbCand(98, true)
-	unavailable.Available = false
-	cs := []Candidate{
-		unavailable,      // 兜底但不可用
-		fbCand(99, true), // 兜底且可用
-	}
-	sortCandidates(cs, []uint{98, 99})
-	if got := ids(cs); !equalIDs(got, []uint{99, 98}) {
-		t.Fatalf("兜底段内可用的应排前面，实际 %v", got)
-	}
-}
-
-// 合并精确与兜底两段候选时，同一条渠道只能出现一次，且保留精确那条。
-//
-// 一条渠道完全可能既精确命中、又开着默认映射（用户既把 claude-opus-4-7
-// 写进了白名单，也给这条渠道配了兜底）。两次查询都想收它，不去重的话
-// 它会以「精确」和「兜底」两个身份同时进候选链：第一次尝试失败后
-// tried 记下渠道 ID，第二次被 filterTried 跳过 —— 白耗一个重试轮次，
-// 而 maxAttempts 是有限的，等于凭空少了一次故障转移的机会。
-//
-// 保留精确那条的理由不只是「先来后到」：精确那条带着它自己的 upstream_name
-// 与计费键，是用户明确为这个模型配置的行；兜底那条的 Binding 指向的是
-// 默认模型行，用它计费会算到别的模型头上。
-func TestMergeCandidatesDedupesExactWins(t *testing.T) {
-	precise := fbCand(10, false)
-	precise.Binding = model.ChannelModel{PublicName: "claude-opus-4-7", UpstreamName: "claude-opus-4-7"}
-	fallbackSameChannel := fbCand(10, true)
-	fallbackSameChannel.Binding = model.ChannelModel{PublicName: "deepseek-chat", UpstreamName: "deepseek-chat"}
-	fallbackOther := fbCand(20, true)
-	fallbackOther.Binding = model.ChannelModel{PublicName: "deepseek-chat", UpstreamName: "deepseek-chat"}
-
-	got := mergeCandidates([]Candidate{precise}, []Candidate{fallbackSameChannel, fallbackOther})
-
-	if len(got) != 2 {
-		t.Fatalf("渠道 10 重复出现应被去掉，期望 2 条候选，实际 %d 条: %v", len(got), ids(got))
-	}
-	if got[0].Channel.ID != 10 || got[0].Fallback {
-		t.Fatalf("第一条应是渠道 10 的精确候选（Fallback=false），实际 %+v", got[0])
-	}
-	if got[0].Binding.PublicName != "claude-opus-4-7" {
-		t.Fatalf("去重必须保留精确那条的 Binding（计费键），实际 %q", got[0].Binding.PublicName)
-	}
-	if got[1].Channel.ID != 20 || !got[1].Fallback {
-		t.Fatalf("第二条应是渠道 20 的兜底候选，实际 %+v", got[1])
+	sortCandidates(cs, []uint{2, 1})
+	for i, want := range []uint{8, 2, 9, 1} {
+		if cs[i].ChannelKeyID != want {
+			t.Fatalf("第 %d 个凭据应为 %d，实际 %d", i, want, cs[i].ChannelKeyID)
+		}
 	}
 }
 
@@ -242,13 +171,6 @@ func TestBuildLogDoesNotMarkExactMatchAsFallback(t *testing.T) {
 	}
 }
 
-// 精确命中的候选绝不能被标成兜底 —— 哪怕它请求的模型名恰好等于渠道的默认模型名。
-//
-// 这条钉住一个真实缺陷：候选行里带着 default_model 列（精确与兜底两轮查询
-// 共用同一个 SELECT），如果按「public_name == default_model」去推断这一行是不是
-// 兜底，那么「客户端请求的模型名正好就是渠道的默认模型名」时会被误判 ——
-// 应该是精确命中的请求被降级成兜底：日志标上「兜底」（用户以为白名单没配好），
-// 路由还把它排到末尾（优先级别白配）。来源必须显式传入，不能从行内容猜。
 func TestBuildCandidatesExactMatchNotMisjudgedAsFallback(t *testing.T) {
 	r := mustRouter(t)
 	rows := []candidateRow{{
@@ -259,84 +181,15 @@ func TestBuildCandidatesExactMatchNotMisjudgedAsFallback(t *testing.T) {
 		PublicName:   "deepseek-chat",
 		UpstreamName: "deepseek-chat",
 		BindingID:    11,
-		DefaultModel: "deepseek-chat", // 与请求名相同
 	}}
 
-	got := r.buildCandidates(rows, CandidateQuery{PublicModel: "deepseek-chat"}, time.Now(), false)
+	got := r.buildCandidates(rows, CandidateQuery{PublicModel: "deepseek-chat"}, time.Now())
 
 	if len(got) != 1 {
 		t.Fatalf("应有 1 条候选，实际 %d", len(got))
 	}
 	if got[0].Fallback {
 		t.Error("请求名与默认模型名相同时，精确命中被误判成了兜底")
-	}
-}
-
-// 兜底轮里，Binding 要指向默认模型那一行：PublicName 是计费键（对外名），
-// UpstreamName 是那一行**配置的上游名** —— 映射照常生效，与精确命中同一语义。
-//
-// 这是「按指定模型单价计费」的落地点：计价引擎按 (渠道, 对外名) 查白名单行，
-// 把 PublicName 设成默认模型名才能命中那条真实存在的价。
-//
-// 测试数据特意让上游名与对外名不同：两者相同时，断言区分不了
-// 「用行的上游名」与「拿对外名硬发」两种实现 —— 后者会让配了映射的行
-// 收到上游不认识的名字（2026-09-21 评审实证的缺陷）。
-func TestBuildCandidatesFallbackUsesDefaultModelAsBinding(t *testing.T) {
-	r := mustRouter(t)
-	rows := []candidateRow{{
-		Channel: model.Channel{
-			ID: 7, Name: "DeepSeek",
-			ExtraConfig: model.JSONMap{"default_model_enabled": true, "default_model": "deepseek-chat"},
-		},
-		PublicName:   "deepseek-chat",
-		UpstreamName: "deepseek-v4.1-flash", // 该行配了对外名 → 上游名映射
-		BindingID:    11,
-		DefaultModel: "deepseek-chat",
-	}}
-
-	got := r.buildCandidates(rows, CandidateQuery{PublicModel: "claude-opus-4-7"}, time.Now(), true)
-
-	if len(got) != 1 {
-		t.Fatalf("应有 1 条候选，实际 %d", len(got))
-	}
-	if !got[0].Fallback {
-		t.Fatal("兜底轮取回的行必须标成兜底")
-	}
-	if got[0].Binding.PublicName != "deepseek-chat" {
-		t.Errorf("计费键应是对外名 deepseek-chat，实际 %q", got[0].Binding.PublicName)
-	}
-	if got[0].Binding.UpstreamName != "deepseek-v4.1-flash" {
-		t.Errorf("上游名应是该行映射的 deepseek-v4.1-flash，实际 %q（映射被忽略，上游会收到它不认识的名字）",
-			got[0].Binding.UpstreamName)
-	}
-	if got[0].Binding.ID != 11 {
-		t.Errorf("Binding.ID 应是默认模型那条白名单行，实际 %d", got[0].Binding.ID)
-	}
-}
-
-// 开关没开的渠道，即便被兜底查询取回来也不能成为兜底候选。
-//
-// SQL 只做粗筛（default_model 键存在），「开关是否真的开着」由
-// ChannelDefaultModel 判定 —— 两者必须一致，否则会把一个用户明确关掉的
-// 渠道重新拉进路由，而界面上它显示的是「关闭」。
-func TestBuildCandidatesSkipsFallbackWhenSwitchOff(t *testing.T) {
-	r := mustRouter(t)
-	rows := []candidateRow{{
-		Channel: model.Channel{
-			ID: 7, Name: "DeepSeek",
-			// 只有模型名、开关是 false
-			ExtraConfig: model.JSONMap{"default_model_enabled": false, "default_model": "deepseek-chat"},
-		},
-		PublicName:   "deepseek-chat",
-		UpstreamName: "deepseek-chat",
-		BindingID:    11,
-		DefaultModel: "deepseek-chat",
-	}}
-
-	got := r.buildCandidates(rows, CandidateQuery{PublicModel: "claude-opus-4-7"}, time.Now(), true)
-
-	if len(got) != 0 {
-		t.Fatalf("开关关着时不该成为兜底候选，实际取到 %d 条", len(got))
 	}
 }
 
@@ -410,5 +263,90 @@ func TestBillingModelPrefersCandidateBinding(t *testing.T) {
 				t.Errorf("BillingModel = %q，期望 %q", got, c.want)
 			}
 		})
+	}
+}
+
+// filterTried 的「二次冷却过滤」必须同时看凭据冷却与渠道冷却：
+// 候选是在重试循环外查的，循环内并发请求或上一轮失败刚把某把凭据/渠道
+// 打进冷却时，这里要立刻跳过它；同渠道其它未冷却凭据仍须继续参与。
+func TestFilterTriedHonorsKeyAndChannelCooldown(t *testing.T) {
+	r := mustRouter(t)
+	r.state.CooldownKey(2, 30*time.Second)
+	cs := []Candidate{
+		{Channel: model.Channel{ID: 10}, ChannelKeyID: 1},
+		{Channel: model.Channel{ID: 10}, ChannelKeyID: 2}, // 并发请求刚冷却的凭据
+		{Channel: model.Channel{ID: 10}, ChannelKeyID: 3},
+		{Channel: model.Channel{ID: 20}, ChannelKeyID: 4},
+	}
+	got := r.filterTried(cs, []uint{1}) // 凭据 1 本次已试过
+	if len(got) != 2 {
+		t.Fatalf("应剩凭据 3、4，实际 %+v", got)
+	}
+	if got[0].ChannelKeyID != 3 || got[1].ChannelKeyID != 4 {
+		t.Fatalf("同渠道未冷却凭据不应被误剔，实际 key ids %d/%d", got[0].ChannelKeyID, got[1].ChannelKeyID)
+	}
+
+	// 渠道级冷却要剔除该渠道全部凭据，其它渠道不受牵连。
+	r.state.Cooldown(10, 30*time.Second)
+	got = r.filterTried(cs, nil)
+	if len(got) != 1 || got[0].ChannelKeyID != 4 {
+		t.Fatalf("渠道冷却后应只剩渠道 20 的凭据，实际 %+v", got)
+	}
+}
+
+// 候选凭据解密：用每行的 key_api_key_enc 解出明文、保留输入（优先级）顺序，
+// 一把坏密文只剔除该凭据、不能中断同渠道后续凭据。
+func TestBuildCandidatesDecryptsKeepsKeyOrder(t *testing.T) {
+	cipher, err := secure.NewCipher("test-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encFirst, err := cipher.Encrypt("sk-first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encBad, _ := secure.NewCipher("other-secret")
+	badCipherText, _ := encBad.Encrypt("sk-bad")
+	encSecond, err := cipher.Encrypt("sk-second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// logger 置空同时钉住解密失败路径不依赖日志器存在。
+	r := &Router{cipher: cipher, state: NewChannelState()}
+	rows := []candidateRow{
+		{Channel: model.Channel{ID: 5, Name: "ch"}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 11, KeyName: "first", KeyAPIKeyEnc: encFirst},
+		{Channel: model.Channel{ID: 5, Name: "ch"}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 12, KeyName: "bad", KeyAPIKeyEnc: badCipherText},
+		{Channel: model.Channel{ID: 5, Name: "ch"}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 13, KeyName: "second", KeyAPIKeyEnc: encSecond},
+		{Channel: model.Channel{ID: 5, Name: "ch"}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 14, KeyName: "noauth"},
+	}
+	got := r.buildCandidates(rows, CandidateQuery{PublicModel: "m"}, time.Now())
+	if len(got) != 3 {
+		t.Fatalf("坏密文凭据应被剔除，期望 3 条，实际 %d: %+v", len(got), got)
+	}
+	wantKeys := []uint{11, 13, 14}
+	wantPlain := []string{"sk-first", "sk-second", ""}
+	for i, c := range got {
+		if c.ChannelKeyID != wantKeys[i] || c.ChannelKeyName == "" {
+			t.Errorf("第 %d 条候选凭据不符: key_id=%d key_name=%q", i, c.ChannelKeyID, c.ChannelKeyName)
+		}
+		if c.APIKeyPlain != wantPlain[i] {
+			t.Errorf("第 %d 条明文 = %q，期望 %q", i, c.APIKeyPlain, wantPlain[i])
+		}
+	}
+	if got[0].ChannelKeyName != "first" || got[1].ChannelKeyName != "second" || got[2].ChannelKeyName != "noauth" {
+		t.Errorf("凭据顺序应按输入优先级保持，实际 %q/%q/%q", got[0].ChannelKeyName, got[1].ChannelKeyName, got[2].ChannelKeyName)
+	}
+}
+
+// 401/403/429/5xx 归因到具体凭据（见 recordFailuresFor）；其余状态码属于渠道/请求级。
+func TestKeyFailureStatus(t *testing.T) {
+	want := map[int]bool{
+		401: true, 403: true, 429: true, 500: true, 502: true, 503: true, 504: true, 599: true,
+		400: false, 404: false, 408: false, 409: false, 422: false, 200: false, 0: false,
+	}
+	for status, w := range want {
+		if got := keyFailureStatus(status); got != w {
+			t.Errorf("keyFailureStatus(%d) = %v，期望 %v", status, got, w)
+		}
 	}
 }

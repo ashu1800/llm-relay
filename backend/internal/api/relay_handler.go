@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"llm-relay/internal/model"
+	"llm-relay/internal/pricing"
 	"llm-relay/internal/relay"
 	relaycache "llm-relay/internal/relay/cache"
 	"llm-relay/internal/relay/convert"
@@ -30,29 +32,23 @@ import (
 //
 // 每个模型额外带 supported_efforts：这个模型能接受的思考档位。同名模型可能挂在
 // 多条渠道上，取并集（见 relay.MergeModelEfforts）—— 请求最终只落在一条渠道上。
+func builtinEfforts(modelID, protocol string) []string {
+	entry, ok := pricing.BuiltinCatalog().MatchMetadata(modelID)
+	if !ok || !entry.SupportsReasoning {
+		return nil
+	}
+	return convert.EffortsForProtocol(protocol)
+}
+
 func (s *Server) listModels(c *gin.Context) {
 	key := apiKeyFromContext(c)
 
-	// 先解析密钥路由：确定「哪些模型可服务」。路由为空的密钥（理论上创建
-	// 路径已拦，老数据兜底）按不限处理，与转发侧 CandidateQuery 空列表同一语义。
-	// 解析一次给两处用（servable 与下面的 scope 收窄）—— jsonb 解析虽轻，
-	// 每个 /v1/models 请求做两遍纯属浪费。
+	// 先按渠道并集缩小查询范围，再逐个校验模型与渠道的对应关系。
 	routes := KeyRoutesOf(key)
-	servable := map[string]bool{}
-	if key != nil {
-		for name, channels := range routes {
-			if len(channels) == 0 {
-				continue
-			}
-			servable[name] = true
-		}
-	}
-
-	// 查行而不是只查名字：supported_efforts 与渠道协议都要用来推导档位。
-	// 同一个模型名可能有多行，所以不能 DISTINCT，去重放到内存里做。
 	q := s.deps.Store.DB().Table("channel_models").
-		Select("channel_models.public_name, channel_models.supported_efforts, channels.protocol").
+		Select("DISTINCT channel_models.channel_id, channel_models.public_name, " + model.ChannelKeyProtocolSQL + " AS protocol").
 		Joins("JOIN channels ON channels.id = channel_models.channel_id AND channels.enabled = true").
+		Joins(model.ChannelKeyJoin).
 		Where("channel_models.enabled = true")
 	if key != nil {
 		ids := KeyChannelScope(routes)
@@ -66,9 +62,9 @@ func (s *Server) listModels(c *gin.Context) {
 	}
 
 	type modelRow struct {
-		PublicName       string           `gorm:"column:public_name"`
-		SupportedEfforts model.StringList `gorm:"column:supported_efforts"`
-		Protocol         string           `gorm:"column:protocol"`
+		ChannelID  uint
+		PublicName string `gorm:"column:public_name"`
+		Protocol   string `gorm:"column:protocol"`
 	}
 	var rows []modelRow
 	if err := q.Order("channel_models.public_name").Scan(&rows).Error; err != nil {
@@ -78,10 +74,7 @@ func (s *Server) listModels(c *gin.Context) {
 		return
 	}
 
-	// 按对外名归并：顺序沿用查询的 public_name 升序（第一次出现的顺序），
-	// 档位取并集。名称白名单与路由的过滤都在内存里做，判据必须与拦截
-	// 请求的 modelAllowed / 路由解析完全同一份（两处各写一个查询条件迟早漂移成
-	// 「列表里有、一调就被拒」）。
+	// 按对外名归并：档位仅来自内置模型能力与渠道协议。
 	order := make([]string, 0, len(rows))
 	perName := make(map[string][][]string, len(rows))
 	for _, r := range rows {
@@ -91,7 +84,7 @@ func (s *Server) listModels(c *gin.Context) {
 			}
 			// 路由里没有这个模型（或它的候选渠道已全部失效）就不列：
 			// 列出来只会让客户端选中后被 403 / 503。
-			if !servable[r.PublicName] {
+			if !slices.Contains(routes[r.PublicName], r.ChannelID) {
 				continue
 			}
 		}
@@ -99,7 +92,7 @@ func (s *Server) listModels(c *gin.Context) {
 			order = append(order, r.PublicName)
 		}
 		perName[r.PublicName] = append(perName[r.PublicName],
-			relay.SupportedEfforts(r.SupportedEfforts, r.Protocol))
+			builtinEfforts(r.PublicName, r.Protocol))
 	}
 
 	now := time.Now().Unix()
@@ -121,7 +114,6 @@ func (s *Server) listModels(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"object": "list", "data": data})
 }
 
-// chatCompletions 是 OpenAI 兼容的对话入口。
 func (s *Server) chatCompletions(c *gin.Context) {
 	s.relayRequest(c, profileOpenAIChat, "", false)
 }
@@ -292,11 +284,11 @@ func (s *Server) relayRequest(c *gin.Context, p *inboundProfile, pathModel strin
 		Stream:           relay.ExtractStream(body),
 		ThinkingLevel:    relay.ExtractThinkingLevel(p.Name, rawBody),
 		AllowedChannels:  allowedChannels,
-		RequireProtocols: nil,
+		RequireProtocols: chatChannelProtocols,
 		Direct:           p.Direct,
 	}
-	if p.Direct {
-		// 直通端点只允许 OpenAI 兼容协议渠道：Anthropic/Gemini 协议的
+	if p.Direct || p == profileEmbeddings {
+		// 直通及向量端点只允许 OpenAI 兼容协议渠道：Anthropic/Gemini 协议的
 		// 转换对图像/音频请求毫无意义，在路由层就排除（见 router.go）
 		req.RequireProtocols = directChannelProtocols
 	}
@@ -355,7 +347,7 @@ func (s *Server) relayRequest(c *gin.Context, p *inboundProfile, pathModel strin
 		if att := res.Attempt; att != nil && att.Stream == nil && att.StatusCode >= 400 {
 			// 截断：网关 502 的 HTML 错误页可达几十 KB，整段回给客户端既难读
 			// 也浪费流量；日志侧另由 BuildLog 兜底，丢不了记录
-			upMsg := relay.TruncateRunes(convert.UpstreamErrorMessage(res.Candidate.Channel.Protocol, att.Body), 800)
+			upMsg := relay.TruncateRunes(convert.UpstreamErrorMessage(res.Candidate.UpstreamProtocol(), att.Body), 800)
 			p.writeError(c, att.StatusCode, upMsg, "upstream_error")
 			s.finalizeLog(req, res, attemptUsage(res), att.StatusCode, upMsg,
 				relay.Timing{FirstByteMs: att.HeaderMs, TotalMs: totalMs}, att.Body, att.Headers)
@@ -392,7 +384,7 @@ func (s *Server) relayRequest(c *gin.Context, p *inboundProfile, pathModel strin
 		// 上游按它自己的协议报错（Anthropic 是 {"type":"error","error":{...}}），
 		// 抽成一行可读信息再回给客户端，别把整段 JSON 塞进 message 里套娃；
 		// 超长错误体（HTML 错误页等）截到 800 字符，与上面失败链同一出口
-		upMsg := relay.TruncateRunes(convert.UpstreamErrorMessage(res.Candidate.Channel.Protocol, att.Body), 800)
+		upMsg := relay.TruncateRunes(convert.UpstreamErrorMessage(res.Candidate.UpstreamProtocol(), att.Body), 800)
 		p.writeError(c, att.StatusCode, upMsg, "upstream_error")
 		s.finalizeLog(req, res, attemptUsage(res), att.StatusCode,
 			upMsg, relay.Timing{

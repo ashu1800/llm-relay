@@ -27,6 +27,7 @@ func TestBooleanFieldsHaveNoGormDefault(t *testing.T) {
 		field  string
 	}{
 		{model.Channel{}, "Enabled"},
+		{model.ChannelKey{}, "Enabled"},
 		{model.ChannelModel{}, "Enabled"},
 		{model.APIKey{}, "Enabled"},
 		// 兜底映射的标记：带默认值时「精确命中的请求」会被顶成兜底，
@@ -155,129 +156,9 @@ func TestWipedPrices(t *testing.T) {
 	})
 }
 
-// 默认模型映射的保存校验。
-//
-// 前端也会拦，但后端必须也拦：接口不是只有界面在用（脚本、备份导入都在打）。
-// 拦的是两种配不上套的状态 ——
-//
-//  1. 开关开着但模型名空：这个组合在路由侧等同于没开（见 relay.ChannelDefaultModel），
-//     保存成功等于给用户一个「配了但没生效」的假象，而表现又是那个 2ms 的 502。
-//  2. 指定的模型不在该渠道白名单里：候选查询的 JOIN 匹配不到它，兜底同样不生效 ——
-//     而且这条更隐蔽，因为白名单看起来是配好的，只是没配这个名字。
-//
-// 注意「开关关着且没填模型名」是合法状态（大多数渠道就是如此），不能拦。
-func TestValidateDefaultModel(t *testing.T) {
-	// mk 快速造白名单行：默认启用，传 false 造停用行
-	mk := func(enabled bool, names ...string) []model.ChannelModel {
-		out := make([]model.ChannelModel, 0, len(names))
-		for _, n := range names {
-			out = append(out, model.ChannelModel{PublicName: n, UpstreamName: n, Enabled: enabled})
-		}
-		return out
+func TestStripLegacyMapping(t *testing.T) {
+	extra := stripDefaultModelMapping(model.JSONMap{"default_model_enabled": true, "default_model": "old", "keep": true})
+	if len(extra) != 1 || extra["keep"] != true {
+		t.Fatalf("旧配置清理错误: %v", extra)
 	}
-	cases := []struct {
-		name    string
-		extra   map[string]any
-		models  []model.ChannelModel
-		wantErr bool
-	}{
-		{"没配（合法）", nil, mk(true, "deepseek-chat"), false},
-		{"开关关着（合法）", map[string]any{"default_model_enabled": false}, mk(true, "deepseek-chat"), false},
-		{"开关关着且没填模型名（合法）", map[string]any{"default_model_enabled": false, "default_model": ""}, mk(true, "deepseek-chat"), false},
-		{"配齐且在白名单里（合法）", map[string]any{"default_model_enabled": true, "default_model": "deepseek-chat"}, mk(true, "deepseek-chat", "deepseek-reasoner"), false},
-		{"开关开着但没填模型名", map[string]any{"default_model_enabled": true}, mk(true, "deepseek-chat"), true},
-		{"开关开着但模型名为空串", map[string]any{"default_model_enabled": true, "default_model": ""}, mk(true, "deepseek-chat"), true},
-		{"开关开着但模型名只有空白", map[string]any{"default_model_enabled": true, "default_model": "  "}, mk(true, "deepseek-chat"), true},
-		{"模型名不在白名单里", map[string]any{"default_model_enabled": true, "default_model": "gpt-4o"}, mk(true, "deepseek-chat"), true},
-		{"白名单为空但开了开关", map[string]any{"default_model_enabled": true, "default_model": "deepseek-chat"}, nil, true},
-		{"模型名两侧空白应剪掉再比", map[string]any{"default_model_enabled": true, "default_model": " deepseek-chat "}, mk(true, "deepseek-chat"), false},
-		// 兜底目标行停用：路由 JOIN 要求 enabled = true，保存放行就是「配了不生效」
-		{"目标行在白名单里但停用", map[string]any{"default_model_enabled": true, "default_model": "deepseek-chat"}, mk(false, "deepseek-chat"), true},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			err := validateDefaultModel(c.extra, c.models)
-			if c.wantErr && err == nil {
-				t.Fatal("应该报错")
-			}
-			if !c.wantErr && err != nil {
-				t.Fatalf("不该报错，实际 %v", err)
-			}
-		})
-	}
-}
-
-// 三个白名单独立端点（整表 PUT / 单条 POST / 单条 DELETE）的兜底校验。
-//
-// 上面那组测的是判据本身，这组测的是「判据喂进去的是改动**之后**的形态」：
-// 库里现状完全合规，这次改动才把它改坏，也必须拦得住。
-// 单条 POST 停用兜底目标那一行、DELETE 删掉它，是两份独立入口，与表单
-// （createChannel/updateChannel 已有校验）各走各的路，所以各钉一条。
-func TestWhitelistChangeKeepsDefaultModelValid(t *testing.T) {
-	extra := map[string]any{"default_model_enabled": true, "default_model": "deepseek-chat"}
-	row := func(id uint, name string, enabled bool) model.ChannelModel {
-		return model.ChannelModel{ID: id, PublicName: name, UpstreamName: name, Enabled: enabled}
-	}
-	// 库里现状：兜底目标那一行启用着，另有一行无关模型
-	cur := func() []model.ChannelModel {
-		return []model.ChannelModel{row(1, "deepseek-chat", true), row(2, "deepseek-reasoner", true)}
-	}
-
-	t.Run("单条 POST 停用兜底目标要拦", func(t *testing.T) {
-		next := whitelistAfterBind(cur(), model.ChannelModel{PublicName: "deepseek-chat", Enabled: false})
-		if len(next) != 2 {
-			t.Fatalf("同对外名是改这一条而非新增，实际 %d 条", len(next))
-		}
-		if err := validateDefaultModel(extra, next); err == nil {
-			t.Fatal("把兜底目标停用应当报错")
-		}
-	})
-
-	t.Run("单条 POST 重新启用兜底目标放行", func(t *testing.T) {
-		rows := []model.ChannelModel{row(1, "deepseek-chat", false), row(2, "deepseek-reasoner", true)}
-		next := whitelistAfterBind(rows, model.ChannelModel{PublicName: "deepseek-chat", Enabled: true})
-		if err := validateDefaultModel(extra, next); err != nil {
-			t.Fatalf("重新启用不该报错，实际 %v", err)
-		}
-	})
-
-	t.Run("单条 POST 新增无关模型放行", func(t *testing.T) {
-		next := whitelistAfterBind(cur(), model.ChannelModel{PublicName: "deepseek-coder", Enabled: true})
-		if len(next) != 3 {
-			t.Fatalf("新对外名应当追加，实际 %d 条", len(next))
-		}
-		if err := validateDefaultModel(extra, next); err != nil {
-			t.Fatalf("新增无关模型不该报错，实际 %v", err)
-		}
-	})
-
-	t.Run("单条 DELETE 删掉兜底目标要拦", func(t *testing.T) {
-		next := whitelistAfterUnbind(cur(), 1)
-		if len(next) != 1 {
-			t.Fatalf("应当只剩一条，实际 %d 条", len(next))
-		}
-		if err := validateDefaultModel(extra, next); err == nil {
-			t.Fatal("删掉兜底目标应当报错")
-		}
-	})
-
-	t.Run("单条 DELETE 删无关行放行", func(t *testing.T) {
-		if err := validateDefaultModel(extra, whitelistAfterUnbind(cur(), 2)); err != nil {
-			t.Fatalf("删无关行不该报错，实际 %v", err)
-		}
-	})
-
-	t.Run("整表 PUT 里兜底目标缺席要拦", func(t *testing.T) {
-		items := []model.ChannelModel{row(0, "deepseek-reasoner", true)}
-		if err := validateDefaultModel(extra, items); err == nil {
-			t.Fatal("整表替换后兜底目标缺席应当报错")
-		}
-	})
-
-	t.Run("开关关着的渠道不受影响", func(t *testing.T) {
-		off := map[string]any{"default_model_enabled": false, "default_model": "deepseek-chat"}
-		if err := validateDefaultModel(off, whitelistAfterUnbind(cur(), 1)); err != nil {
-			t.Fatalf("开关关着时删任何行都不该拦，实际 %v", err)
-		}
-	})
 }

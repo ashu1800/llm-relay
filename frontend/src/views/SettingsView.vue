@@ -906,7 +906,7 @@ onMounted(() => {
         <span class="cartridge-badge">RELAY CARTRIDGE DOCK</span>
       </div>
       <div class="note">
-        导出渠道、模型、绑定、模板、密钥与手工定价，用于换机或重装后快速恢复。
+        导出渠道、模型绑定、模板、密钥与倍率规则，用于换机或重装后快速恢复；内置 USD 价格目录随程序版本发布，不随备份导出。
         调用日志与统计属于运行数据，请直接备份数据库卷。
       </div>
       <div class="backup-note cartridge-slot">

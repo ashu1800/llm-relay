@@ -17,6 +17,8 @@ import (
 	"testing"
 
 	"gorm.io/gorm"
+
+	"llm-relay/internal/model"
 )
 
 // testStore 按环境变量连库；没配置就跳过。
@@ -62,7 +64,8 @@ func TestMigrateFreshDatabase(t *testing.T) {
 	// 只删其它表的话，残留的 model_prices 会让「全新库」这个前提不成立，
 	// 表现是本测试在整套测试里跑时失败、单独跑时通过（实测过）。
 	tables := []string{"request_payloads", "request_logs", "channel_models",
-		"channels", "channel_groups", "api_keys", "proxies", "settings", "model_prices"}
+		"channels", "channel_keys", "channel_groups", "api_keys", "proxies",
+		"client_aliases", "settings", "model_prices"}
 	for _, tbl := range tables {
 		s.db.Exec("DROP TABLE IF EXISTS " + tbl + " CASCADE")
 	}
@@ -170,12 +173,12 @@ func TestMigrateRemovesGroupSchemaAndBackfillsKeyRoutes(t *testing.T) {
 		}
 	}
 	// 一把只选了 mig-model 的密钥 + 一把「不限模型」的密钥
-	if err := db.Exec(`INSERT INTO api_keys (name, key_hash, enabled, allowed_models, created_at, updated_at)
-		VALUES ('__mig_probe_key__', '__mig_hash__', true, '["mig-model"]', now(), now())`).Error; err != nil {
+	if err := db.Exec(`INSERT INTO api_keys (name, key_hash, enabled, allowed_models, cache_enabled, created_at, updated_at)
+		VALUES ('__mig_probe_key__', '__mig_hash__', true, '["mig-model"]', false, now(), now())`).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`INSERT INTO api_keys (name, key_hash, enabled, allowed_models, created_at, updated_at)
-		VALUES ('__mig_open_key__', '__mig_hash_open__', true, '[]', now(), now())`).Error; err != nil {
+	if err := db.Exec(`INSERT INTO api_keys (name, key_hash, enabled, allowed_models, cache_enabled, created_at, updated_at)
+		VALUES ('__mig_open_key__', '__mig_hash_open__', true, '[]', false, now(), now())`).Error; err != nil {
 		t.Fatal(err)
 	}
 
@@ -403,5 +406,115 @@ func TestForeignKeyConstraints(t *testing.T) {
 	db.Raw("SELECT count(*) FROM channel_models WHERE channel_id = ?", cid).Scan(&left)
 	if left != 0 {
 		t.Errorf("渠道删除后其白名单行应被 CASCADE 带走，实际残留 %d 行", left)
+	}
+}
+
+// TestMigrateChannelKeyFromLegacyColumns 钉住渠道单密钥迁移：
+//   - 旧渠道 api_key_enc/api_key_hint 复制成一条「默认密钥」渠道凭据；
+//   - 旧单密钥是渠道级全模型，Models 必须为空数组（models: [] = 全部），
+//     不是当时白名单的名字子集；
+//   - 已有渠道凭据的渠道不重复建默认凭据；
+//   - 迁移后 channels 上的旧密钥列清空，且重复迁移幂等。
+func TestMigrateChannelKeyFromLegacyColumns(t *testing.T) {
+	s := testStore(t)
+	if err := s.Migrate(); err != nil {
+		t.Fatalf("初始迁移失败: %v", err)
+	}
+	db := s.db
+	cleanup := func() {
+		db.Exec(`DELETE FROM channel_keys WHERE channel_id IN (SELECT id FROM channels WHERE name LIKE ?)`, "ckmig-it-%")
+		db.Exec(`DELETE FROM channel_models WHERE channel_id IN (SELECT id FROM channels WHERE name LIKE ?)`, "ckmig-it-%")
+		db.Exec(`DELETE FROM channels WHERE name LIKE ?`, "ckmig-it-%")
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+
+	// 强制走一次旧列→渠道凭据迁移
+	db.Exec(`DELETE FROM settings WHERE key = 'channel_keys_migration_v1'`)
+
+	if err := db.Exec(`INSERT INTO channels (name, base_url, protocol, enabled, api_key_enc, api_key_hint, created_at, updated_at)
+		VALUES ('ckmig-it-ch', 'http://x', 'openai-chat', true, 'CIPHER-OLD', 'sk-old...hint', now(), now())`).Error; err != nil {
+		t.Fatalf("造旧渠道失败: %v", err)
+	}
+	var cid uint
+	db.Raw("SELECT id FROM channels WHERE name = 'ckmig-it-ch'").Scan(&cid)
+	if err := db.Exec(`INSERT INTO channel_models (channel_id, public_name, upstream_name, enabled, created_at, updated_at)
+		VALUES (?, 'ckmig-m', 'ckmig-m', true, now(), now())`, cid).Error; err != nil {
+		t.Fatalf("造旧白名单失败: %v", err)
+	}
+
+	// 第二个渠道已经有渠道凭据：迁移只能清旧列，不能补出第二条默认凭据
+	if err := db.Exec(`INSERT INTO channels (name, base_url, protocol, enabled, api_key_enc, api_key_hint, created_at, updated_at)
+		VALUES ('ckmig-it-haskey', 'http://x', 'openai-chat', true, 'CIPHER-LEG2', 'sk-leg2...hint', now(), now())`).Error; err != nil {
+		t.Fatalf("造已有凭据的旧渠道失败: %v", err)
+	}
+	var cid2 uint
+	db.Raw("SELECT id FROM channels WHERE name = 'ckmig-it-haskey'").Scan(&cid2)
+	if err := db.Exec(`INSERT INTO channel_keys (channel_id, name, api_key_enc, api_key_hint, enabled, priority, models, created_at, updated_at)
+		VALUES (?, 'self', 'CIPHER-EXIST', 'sk-self...hint', true, 5, '["ckmig-m"]', now(), now())`, cid2).Error; err != nil {
+		t.Fatalf("造已有渠道凭据失败: %v", err)
+	}
+
+	if err := s.Migrate(); err != nil {
+		t.Fatalf("旧渠道凭据迁移失败: %v", err)
+	}
+
+	var keys []model.ChannelKey
+	if err := db.Where("channel_id = ?", cid).Find(&keys).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 1 {
+		t.Fatalf("旧单密钥应迁移为 1 条默认凭据，实际 %d", len(keys))
+	}
+	k := keys[0]
+	if k.Name != "默认密钥" || !k.Enabled || k.Priority != 0 ||
+		k.APIKeyEnc != "CIPHER-OLD" || k.APIKeyHint != "sk-old...hint" {
+		t.Errorf("迁移出的默认凭据字段不对: %+v", k)
+	}
+	if len(k.Models) != 0 {
+		t.Errorf("旧单密钥为全部模型，Models 应为 []，实际 %v", k.Models)
+	}
+	var rawModels string
+	db.Raw("SELECT models FROM channel_keys WHERE channel_id = ?", cid).Scan(&rawModels)
+	if strings.TrimSpace(rawModels) != "[]" {
+		t.Errorf("迁移后的 models 列必须是 jsonb 数组 []，实际 %q", rawModels)
+	}
+	var ch model.Channel
+	if err := db.First(&ch, cid).Error; err != nil {
+		t.Fatal(err)
+	}
+	if ch.APIKeyEnc != "" || ch.APIKeyHint != "" {
+		t.Errorf("迁移后渠道旧密钥列应清空，实际 enc=%q hint=%q", ch.APIKeyEnc, ch.APIKeyHint)
+	}
+
+	var keys2 []model.ChannelKey
+	if err := db.Where("channel_id = ?", cid2).Find(&keys2).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(keys2) != 1 || keys2[0].Name != "self" || keys2[0].Priority != 5 ||
+		len(keys2[0].Models) != 1 || keys2[0].Models[0] != "ckmig-m" ||
+		keys2[0].APIKeyEnc != "CIPHER-EXIST" {
+		t.Errorf("已有凭据的渠道被迁移改写了: %+v", keys2)
+	}
+	var ch2 model.Channel
+	if err := db.First(&ch2, cid2).Error; err != nil {
+		t.Fatal(err)
+	}
+	if ch2.APIKeyEnc != "" || ch2.APIKeyHint != "" {
+		t.Errorf("已有凭据的渠道旧密钥列也应清空，实际 enc=%q hint=%q", ch2.APIKeyEnc, ch2.APIKeyHint)
+	}
+
+	// 幂等：再迁移一次不产生第二条默认凭据，也不改回旧列
+	if err := s.Migrate(); err != nil {
+		t.Fatalf("重复迁移应幂等: %v", err)
+	}
+	var n int64
+	db.Model(&model.ChannelKey{}).Where("channel_id = ?", cid).Count(&n)
+	if n != 1 {
+		t.Errorf("重复迁移后默认凭据数应为 1，实际 %d", n)
+	}
+	db.First(&ch, cid)
+	if ch.APIKeyEnc != "" || ch.APIKeyHint != "" {
+		t.Errorf("重复迁移后旧列应保持清空，实际 enc=%q hint=%q", ch.APIKeyEnc, ch.APIKeyHint)
 	}
 }

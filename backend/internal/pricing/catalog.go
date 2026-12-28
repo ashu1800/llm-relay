@@ -48,17 +48,18 @@ const CatalogSettingKey = "price_catalog_v1"
 // 上游字段是「每 1 token」的小数（如 2.5e-6），这里在解析时统一乘 1e6
 // 折成「每百万」；三个非 token 维度上游本来就是每单位口径，照单全收。
 type CatalogEntry struct {
-	Mode            string  `json:"mode"`
-	Provider        string  `json:"provider"`
-	InputPer1M      float64 `json:"in,omitempty"`
-	OutputPer1M     float64 `json:"out,omitempty"`
-	CacheReadPer1M  float64 `json:"cr,omitempty"`
-	CacheWritePer1M float64 `json:"cw,omitempty"`
-	PerImage        float64 `json:"img,omitempty"`
-	PerSecond       float64 `json:"sec,omitempty"`
-	PerCharacter    float64 `json:"chr,omitempty"`
-	MaxInput        int64   `json:"max_in,omitempty"`
-	MaxOutput       int64   `json:"max_out,omitempty"`
+	Mode              string  `json:"mode"`
+	Provider          string  `json:"provider"`
+	InputPer1M        float64 `json:"in,omitempty"`
+	OutputPer1M       float64 `json:"out,omitempty"`
+	CacheReadPer1M    float64 `json:"cr,omitempty"`
+	CacheWritePer1M   float64 `json:"cw,omitempty"`
+	PerImage          float64 `json:"img,omitempty"`
+	PerSecond         float64 `json:"sec,omitempty"`
+	PerCharacter      float64 `json:"chr,omitempty"`
+	MaxInput          int64   `json:"max_in,omitempty"`
+	MaxOutput         int64   `json:"max_out,omitempty"`
+	SupportsReasoning bool    `json:"reasoning,omitempty"`
 }
 
 // HasPrice 报告这个条目是否带任何价格信息。目录里存在少量只有元数据
@@ -132,31 +133,28 @@ func ParseLiteLLMRaw(raw []byte) (*Catalog, error) {
 			continue
 		}
 		entry := CatalogEntry{
-			Mode:            strField(raw, "mode"),
-			Provider:        provider,
-			InputPer1M:      perMillionField(raw, "input_cost_per_token"),
-			OutputPer1M:     perMillionField(raw, "output_cost_per_token"),
-			CacheReadPer1M:  perMillionField(raw, "cache_read_input_token_cost"),
-			CacheWritePer1M: perMillionField(raw, "cache_creation_input_token_cost"),
-			PerImage:        unitField(raw, "output_cost_per_image", "input_cost_per_image"),
-			PerSecond:       unitField(raw, "input_cost_per_second"),
-			PerCharacter:    unitField(raw, "input_cost_per_character"),
-			MaxInput:        intField(raw, "max_input_tokens"),
-			MaxOutput:       intField(raw, "max_output_tokens"),
+			Mode:              strField(raw, "mode"),
+			Provider:          provider,
+			InputPer1M:        perMillionField(raw, "input_cost_per_token"),
+			OutputPer1M:       perMillionField(raw, "output_cost_per_token"),
+			CacheReadPer1M:    perMillionField(raw, "cache_read_input_token_cost"),
+			CacheWritePer1M:   perMillionField(raw, "cache_creation_input_token_cost"),
+			PerImage:          unitField(raw, "output_cost_per_image", "input_cost_per_image"),
+			PerSecond:         unitField(raw, "input_cost_per_second"),
+			PerCharacter:      unitField(raw, "input_cost_per_character"),
+			MaxInput:          intField(raw, "max_input_tokens"),
+			MaxOutput:         intField(raw, "max_output_tokens"),
+			SupportsReasoning: boolField(raw, "supports_reasoning"),
 		}
 		cat.providers[provider] = true
 		cat.Entries[key] = entry
-		norm := NormalizeModelName(key, cat.providers)
-		cat.normIndex[norm] = append(cat.normIndex[norm], key)
 	}
 	if len(cat.Entries) == 0 {
 		return nil, fmt.Errorf("参考价库解析后是空的")
 	}
-	// 归一化桶内的键排序：MatchBest 取「同族最新」依赖稳定顺序
-	// （日期后缀相同时取字典序最大者），map 遍历顺序不可依赖。
-	for _, keys := range cat.normIndex {
-		sort.Strings(keys)
-	}
+	// 归一化索引必须在收集完全部 provider 后构建，否则 map 遍历顺序会导致
+	// 带供应商前缀的模型名偶发无法归一化。
+	rebuildIndex(cat)
 	return cat, nil
 }
 
@@ -181,6 +179,12 @@ func unitField(raw map[string]any, keys ...string) float64 {
 		}
 	}
 	return 0
+}
+
+func boolField(raw map[string]any, key string) bool {
+	v, ok := raw[key]
+	b, ok := v.(bool)
+	return ok && b
 }
 
 // numField 取数值字段。上游有个别条目把价格写成字符串（如 "0"），
@@ -300,7 +304,41 @@ func (c *Catalog) Search(q, mode string, limit int) []CatalogHit {
 	return out
 }
 
-// MatchBest 返回「这个模型名在目录里最可能对应的条目」。
+// MatchMetadata 按精确键或归一化同族名查找模型元数据，不要求该条目含价格。
+func (c *Catalog) MatchMetadata(name string) (CatalogEntry, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return CatalogEntry{}, false
+	}
+	if entry, ok := c.Entries[name]; ok {
+		return entry, true
+	}
+	keys := c.normIndex[c.normalize(name)]
+	for i := len(keys) - 1; i >= 0; i-- {
+		return c.Entries[keys[i]], true
+	}
+	return CatalogEntry{}, false
+}
+
+// 不用前缀/包含搜索猜价：不同模型价格差异很大，猜错比漏价更危险。
+func (c *Catalog) MatchForBilling(name string) (CatalogEntry, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return CatalogEntry{}, false
+	}
+	if entry, ok := c.Entries[name]; ok && entry.HasPrice() {
+		return entry, true
+	}
+	keys := c.normIndex[c.normalize(name)]
+	for i := len(keys) - 1; i >= 0; i-- {
+		if entry := c.Entries[keys[i]]; entry.HasPrice() {
+			return entry, true
+		}
+	}
+	return CatalogEntry{}, false
+}
+
+// MatchBest 返回适合 UI 搜索建议的最可能目录条目（可包含前缀匹配）。
 //
 // 三级匹配：键精确 → 归一化相等 → 同族日期取最新（gpt-4o 的对外名往往
 // 不带日期，目录里却只有带日期的 gpt-4o-2024-08-06 与不带日期的 gpt-4o

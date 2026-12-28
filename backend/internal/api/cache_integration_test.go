@@ -54,7 +54,7 @@ func newCacheTestEnv(t *testing.T, cacheEnabled bool) *cacheTestEnv {
 	if err := db.Exec(`ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS cache_enabled boolean NOT NULL DEFAULT false`).Error; err != nil {
 		t.Fatalf("补 cache_enabled 列失败: %v", err)
 	}
-	if err := db.AutoMigrate(&model.Channel{}, &model.ChannelModel{}, &model.APIKey{},
+	if err := db.AutoMigrate(&model.ChannelKey{}, &model.Channel{}, &model.ChannelModel{}, &model.APIKey{},
 		&model.RequestLog{}, &model.RequestPayload{}); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
@@ -102,6 +102,7 @@ func fixtureCacheChannelAndKey(t *testing.T, db *gorm.DB, upstreamURL string, ke
 	if err := db.Create(&ch).Error; err != nil {
 		t.Fatal(err)
 	}
+	fixtureUpstreamKey(t, db, ch.ID)
 	const publicName = "itest-cache-model"
 	if err := db.Create(&model.ChannelModel{
 		ChannelID: ch.ID, PublicName: publicName, UpstreamName: "itest-cache-up", Enabled: true,

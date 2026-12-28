@@ -86,6 +86,7 @@ func (s *Store) Migrate() error {
 	}
 	if err := s.db.AutoMigrate(
 		&model.Channel{},
+		&model.ChannelKey{},
 		&model.ChannelModel{},
 		&model.ModelPrice{},
 		&model.APIKey{},
@@ -96,6 +97,9 @@ func (s *Store) Migrate() error {
 		&model.ClientAlias{},
 	); err != nil {
 		return fmt.Errorf("数据库迁移失败: %w", err)
+	}
+	if err := s.migrateChannelKeys(); err != nil {
+		return err
 	}
 	// 单价从「渠道 × 模型」搬到「模型级」（2026-10-27）。必须在 AutoMigrate
 	// 之后：新表得先存在。它读的是 channel_models 上**即将被删掉**的老价格列，
@@ -695,7 +699,74 @@ func (s *Store) migratePricesToModelLevel() error {
 	return nil
 }
 
-// maxDec 返回两个 decimal 中较大的一个（用于迁移时取「各渠道最高价」）。
+// migrateChannelKeys 把旧渠道单密钥幂等迁移为一条默认渠道凭据。
+//
+// 旧渠道只有一把「渠道级」密钥，它本来能服务该渠道的全部模型，所以迁移
+// 出来的默认凭据 Models 必须为空数组（models: [] = 覆盖全部），不能收窄成
+// 当时的白名单名字子集。旧列 api_key_enc / api_key_hint 只在这一步读取，
+// 迁移完成后立刻清空：之后所有读写只走 channel_keys，避免两份密文互相漂移。
+//
+// 幂等：以 channel_keys 是否已有行（而不是按名字）判断是否已迁移；中途失败
+// 重启后已建凭据的渠道跳过、未建的继续，最后成功才写标记。标记已存在时
+// 仍执行一次旧列清空，照顾早期构建写下标记却没清列的库。
+func (s *Store) migrateChannelKeys() error {
+	const markerKey = "channel_keys_migration_v1"
+	var marker model.Setting
+	err := s.db.Where("key = ?", markerKey).First(&marker).Error
+	if err == nil {
+		return s.clearLegacyChannelKeyColumns()
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return fmt.Errorf("读取渠道凭据迁移标记失败: %w", err)
+	}
+	var channels []model.Channel
+	if err := s.db.Order("id").Find(&channels).Error; err != nil {
+		return fmt.Errorf("读取渠道失败: %w", err)
+	}
+	created := 0
+	for _, ch := range channels {
+		var keys []model.ChannelKey
+		if err := s.db.Where("channel_id = ?", ch.ID).Find(&keys).Error; err != nil {
+			return fmt.Errorf("读取渠道 %d 凭据失败: %w", ch.ID, err)
+		}
+		if len(keys) > 0 {
+			continue
+		}
+		key := model.ChannelKey{
+			ChannelID: ch.ID, Name: "默认密钥",
+			APIKeyEnc: ch.APIKeyEnc, APIKeyHint: ch.APIKeyHint,
+			Enabled: true, Priority: 0, Models: model.StringList{},
+		}
+		if err := s.db.Create(&key).Error; err != nil {
+			return fmt.Errorf("创建渠道 %d 默认凭据失败: %w", ch.ID, err)
+		}
+		created++
+	}
+	if err := s.clearLegacyChannelKeyColumns(); err != nil {
+		return err
+	}
+	if err := s.db.Create(&model.Setting{Key: markerKey, Value: model.JSONMap{"value": true}}).Error; err != nil {
+		return fmt.Errorf("写入渠道凭据迁移标记失败: %w", err)
+	}
+	slog.Info("渠道单密钥已迁移为渠道凭据", "新增凭据", created)
+	return nil
+}
+
+// clearLegacyChannelKeyColumns 清空 channels 上仅供迁移的旧密钥列。
+// 清空操作本身幂等，且每次启动执行：早期构建写下了迁移标记却漏了这一步，
+// 不能因为标记存在就让残留密文永远留在渠道行上。
+func (s *Store) clearLegacyChannelKeyColumns() error {
+	if !s.hasColumn("channels", "api_key_enc") && !s.hasColumn("channels", "api_key_hint") {
+		return nil
+	}
+	if err := s.db.Exec(`UPDATE channels SET api_key_enc = '', api_key_hint = ''
+		WHERE (api_key_enc <> '' OR api_key_hint <> '')
+		AND EXISTS (SELECT 1 FROM channel_keys WHERE channel_id = channels.id)`).Error; err != nil {
+		return fmt.Errorf("清空渠道旧密钥列失败: %w", err)
+	}
+	return nil
+}
+
 func maxDec(a, b decimal.Decimal) decimal.Decimal {
 	if b.GreaterThan(a) {
 		return b
@@ -741,6 +812,9 @@ func (s *Store) EnsureForeignKeys() error {
 	stmts := []string{
 		"ALTER TABLE channel_models DROP CONSTRAINT IF EXISTS fk_channel_models_channel",
 		`ALTER TABLE channel_models ADD CONSTRAINT fk_channel_models_channel
+			FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE`,
+		"ALTER TABLE channel_keys DROP CONSTRAINT IF EXISTS fk_channel_keys_channel",
+		`ALTER TABLE channel_keys ADD CONSTRAINT fk_channel_keys_channel
 			FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE`,
 	}
 	for _, stmt := range stmts {

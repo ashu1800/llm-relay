@@ -1,8 +1,10 @@
 package relay
 
 import (
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 // 「没有可用渠道」时的补充说明。
@@ -133,5 +135,173 @@ func TestModelsHintText(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// 同渠道接管成功（key1 失败、同渠道 key2 成功）后，先前那次失败绝不能
+// 在 defer 的异步记账里把渠道重新标成失败 / 推进渠道连击。
+func TestRecordFailuresSkipsSucceededChannel(t *testing.T) {
+	svc := NewService(newBrokenDB(t), nil, Options{}, nil)
+	st := NewChannelState()
+	svc.SetChannelState(st)
+	svc.recordFailuresFor([]failRecord{
+		{channelID: 1, keyID: 11, keyName: "bad-key", status: 401, msg: "上游返回 401"},
+		{channelID: 1, keyID: 12, keyName: "ok-key", status: 0, msg: "网络失败"},
+		{channelID: 2, keyID: 21, keyName: "other", status: 401, msg: "上游返回 401"},
+	}, 1)
+	st.mu.Lock()
+	chStreak := st.failStreak[1]
+	keyStreak := st.keyFailStreak[11]
+	otherKeys := st.keyFailStreak[21]
+	st.mu.Unlock()
+	if chStreak != 0 {
+		t.Fatalf("成功渠道 1 不应被记失败，渠道连击应为 0，实际 %d", chStreak)
+	}
+	if keyStreak != 0 {
+		t.Fatalf("成功渠道里的失败凭据不应再记账，凭据连击应为 0，实际 %d", keyStreak)
+	}
+	if _, cooling := st.InCooldown(1, time.Now()); cooling {
+		t.Fatal("成功渠道不应进冷却")
+	}
+	// 其它渠道的失败照常记账（同一 key 级失败只记凭据连击，不动渠道 2）。
+	if otherKeys != 1 {
+		t.Fatalf("渠道 2 的凭据失败应记 1 次连击，实际 %d", otherKeys)
+	}
+}
+
+// 全部凭据都失败仍不能熔断整条渠道：401/429/500 都是凭据级状态码，
+// 每条只推进各自 keyFailStreak，渠道 failStreak 保持 0。
+func TestRecordFailuresAllKeysFailKeepsChannelHealthy(t *testing.T) {
+	svc := NewService(newBrokenDB(t), nil, Options{}, nil)
+	st := NewChannelState()
+	svc.SetChannelState(st)
+	svc.recordFailures([]failRecord{
+		{channelID: 7, keyID: 71, keyName: "a", status: 401, msg: "401"},
+		{channelID: 7, keyID: 72, keyName: "b", status: 429, msg: "429"},
+		{channelID: 7, keyID: 73, keyName: "c", status: 500, msg: "500"},
+	})
+	st.mu.Lock()
+	chStreak := st.failStreak[7]
+	k1 := st.keyFailStreak[71]
+	k2 := st.keyFailStreak[72]
+	k3 := st.keyFailStreak[73]
+	st.mu.Unlock()
+	if chStreak != 0 {
+		t.Fatalf("全部凭据失败也不应推进渠道连击，实际 %d", chStreak)
+	}
+	if _, cooling := st.InCooldown(7, time.Now()); cooling {
+		t.Fatal("全部凭据失败不应熔断整条渠道")
+	}
+	if k1 != 1 || k2 != 1 || k3 != 1 {
+		t.Fatalf("三把凭据应各记 1 次连击，实际 %d/%d/%d", k1, k2, k3)
+	}
+}
+
+// 渠道级（网络层）失败在同一请求里试遍同渠道多把凭据时，只算这条渠道
+// 的 1 次失败，不能因一把凭据一次就把渠道连击推到熔断阈值。
+func TestRecordFailuresDedupesChannelFailures(t *testing.T) {
+	svc := NewService(newBrokenDB(t), nil, Options{}, nil)
+	st := NewChannelState()
+	svc.SetChannelState(st)
+	svc.recordFailures([]failRecord{
+		{channelID: 7, keyID: 71, status: 0, msg: "net"},
+		{channelID: 7, keyID: 72, status: 0, msg: "net"},
+		{channelID: 7, keyID: 73, status: 0, msg: "net"},
+	})
+	st.mu.Lock()
+	chStreak := st.failStreak[7]
+	st.mu.Unlock()
+	if chStreak != 1 {
+		t.Fatalf("同渠道多把凭据的网络失败应去重为 1 次，实际 %d", chStreak)
+	}
+	if _, cooling := st.InCooldown(7, time.Now()); cooling {
+		t.Fatal("单次请求不应因试遍多把凭据就触发渠道自动冷却")
+	}
+}
+
+// 请求形状类失败只有**不同渠道**同样报同一状态码才豁免记账；同渠道
+// 多把凭据都报 400 不算共识，只记渠道一次。
+func TestRecordFailuresSameChannelShapeNotConsensus(t *testing.T) {
+	svc := NewService(newBrokenDB(t), nil, Options{}, nil)
+	st := NewChannelState()
+	svc.SetChannelState(st)
+	svc.recordFailures([]failRecord{
+		{channelID: 7, keyID: 71, status: 400, shape: true, msg: "400"},
+		{channelID: 7, keyID: 72, status: 400, shape: true, msg: "400"},
+	})
+	st.mu.Lock()
+	chStreak := st.failStreak[7]
+	st.mu.Unlock()
+	if chStreak != 1 {
+		t.Fatalf("同渠道两把凭据的 400 不应豁免、也不应重复记账，实际连击 %d", chStreak)
+	}
+
+	st2 := NewChannelState()
+	svc.SetChannelState(st2)
+	svc.recordFailures([]failRecord{
+		{channelID: 7, keyID: 71, status: 400, shape: true, msg: "400"},
+		{channelID: 8, keyID: 81, status: 400, shape: true, msg: "400"},
+	})
+	st2.mu.Lock()
+	a := st2.failStreak[7]
+	b := st2.failStreak[8]
+	st2.mu.Unlock()
+	if a != 0 || b != 0 {
+		t.Fatalf("两个不同渠道的 400 应被共识豁免，实际连击 %d/%d", a, b)
+	}
+}
+
+// 失败链路 JSON 必须带 channel_key_id / channel_key_name，排障时才能分辨
+// 同渠道里是哪把凭据失败了。
+func TestTrailToJSONMapIncludesChannelKey(t *testing.T) {
+	got := trailToJSONMap([]AttemptTrail{{
+		ChannelID: 7, ChannelName: "ch", ChannelKeyID: 3, ChannelKeyName: "primary",
+		StatusCode: 429, Error: "limit",
+	}})
+	steps, ok := got["steps"].([]map[string]any)
+	if !ok || len(steps) != 1 {
+		t.Fatalf("steps 形状不符: %+v", got)
+	}
+	if gotID, _ := steps[0]["channel_key_id"].(uint); gotID != 3 {
+		t.Errorf("channel_key_id = %v，期望 3", steps[0]["channel_key_id"])
+	}
+	if gotName, _ := steps[0]["channel_key_name"].(string); gotName != "primary" {
+		t.Errorf("channel_key_name = %v，期望 primary", steps[0]["channel_key_name"])
+	}
+}
+
+// 凭据级冷却只作用于该凭据，且不广播渠道级 cooldown 事件；渠道级冷却
+// 仍照旧广播事件。5xx（含 500）也纳入冷却，避免 500 永远不冷却。
+func TestApplyCooldownForKeyScopesToKey(t *testing.T) {
+	svc := NewService(newBrokenDB(t), nil, Options{}, nil)
+	record, snapshot := collectEvents()
+	svc.OnChannelEvent = record
+	st := NewChannelState()
+	svc.SetChannelState(st)
+
+	h := make(http.Header)
+	h.Set("Retry-After", "20")
+	svc.applyCooldownForKey(5, 55, &Attempt{StatusCode: http.StatusTooManyRequests, Headers: h})
+	if left, in := st.InKeyCooldown(55, time.Now()); !in || left < 10*time.Second {
+		t.Fatalf("凭据 55 应按 Retry-After 冷却，in=%v left=%v", in, left)
+	}
+	if _, in := st.InCooldown(5, time.Now()); in {
+		t.Fatal("凭据级冷却不应把渠道 5 也冷却")
+	}
+	if events := snapshot(); len(events) != 0 {
+		t.Fatalf("凭据级冷却不应广播渠道 cooldown 事件，实际 %d 条", len(events))
+	}
+
+	svc.applyCooldownForKey(5, 56, &Attempt{StatusCode: http.StatusInternalServerError, Headers: make(http.Header)})
+	if _, in := st.InKeyCooldown(56, time.Now()); !in {
+		t.Fatal("500 也应冷却具体凭据")
+	}
+
+	svc.applyCooldown(6, &Attempt{StatusCode: http.StatusTooManyRequests, Headers: make(http.Header)})
+	if _, in := st.InCooldown(6, time.Now()); !in {
+		t.Fatal("渠道级冷却仍应生效")
+	}
+	if events := snapshot(); len(events) != 1 || events[0].ChannelID != 6 {
+		t.Fatalf("渠道级冷却应广播 1 条渠道 6 事件，实际 %+v", events)
 	}
 }

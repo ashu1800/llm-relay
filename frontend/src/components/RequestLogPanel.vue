@@ -41,7 +41,8 @@ import { onLive, createThrottledLiveReloader, liveConnected } from '@/composable
 import { useCopyFeedback } from '@/composables/useCopyFeedback'
 import NewLogEffect, { type FxTarget } from '@/components/NewLogEffect.vue'
 import { useLogFxStore } from '@/stores/logFx'
-import { costText, splitCostParts, symbolOf } from '@/utils/money'
+import { splitCostParts } from '@/utils/money'
+import { isUnpricedPricing, logCostText, pricingSourceText } from '@/components/logPricing'
 import { writeClipboard } from '@/utils/clipboard'
 import { fmtTime, fmtTimeCompact, pad2 } from '@/utils/fmtTime'
 import { modalWidth } from '@/utils/modalWidth'
@@ -1527,14 +1528,15 @@ function fmtTokens(v: number | null | undefined) {
 // 固定四位的代价：小于 0.00005 的费用显示成 0.0000（最便宜一单约 0.000938，
 // 四位下是 0.0009）。要看精确值可以点开这一行的详情 —— 详情不传 decimals，
 // 走原来的分档规则。
-function fmtCost(v: string, currency?: string) {
-  return costText(v, currency, 4)
+function logCost(record: RequestLog): string {
+  return logCostText(record, 4)
 }
 
 // 费用为什么是这么多：把当时生效的倍率摊在金额旁边。
 // 时段倍率按服务器本地时间命中，用户核对账单时最常问的就是「这笔怎么贵了」。
 function costMultiplierTag(row: RequestLog) {
   const s = row.pricing_snapshot
+  if (isUnpricedPricing(s)) return { peak: '', fixed: '' }
   if (!s || s.multiplier == null) return { peak: '', fixed: '' }
   const m = Number(s.multiplier)
   if (!m || m === 1) return { peak: '', fixed: '' }
@@ -1549,28 +1551,7 @@ function costMultiplierTag(row: RequestLog) {
 
 // 计价一行：把快照里的单价与来源写清楚，便于与「价格试算」对照
 function multiplierSourceText(row: RequestLog) {
-  const s = row.pricing_snapshot
-  if (!s) return ''
-  // 库里可能是 {}（早期版本对这个字段写过空对象）：没有单价就没有「计价」可讲，
-  // 不判断的话界面上会出现「输入 $undefined」
-  if (s.input_per_1m == null && s.input == null) return ''
-  const parts: string[] = []
-  // 单价符号取快照里的币种：日志里存的单价与金额必须是同一个口径，
-  // 否则这一行会和上面的费用对不上（¥ 的金额配 $ 的单价）
-  const sym = symbolOf(s.currency)
-  parts.push('输入 ' + sym + (s.input_per_1m ?? s.input) + ' / 输出 ' + sym + (s.output_per_1m ?? s.output) + ' 每 1M')
-  if (Number(s.fixed_multiplier) && Number(s.fixed_multiplier) !== 1) {
-    parts.push('固定倍率 ×' + s.fixed_multiplier)
-  }
-  if (s.peak_applied) {
-    parts.push('命中时段：' + (s.peak_label || '未命名') + ' ×' + s.multiplier)
-  } else if (s.multiplier_source === 'fixed') {
-    parts.push('按固定倍率 ×' + s.multiplier)
-  } else {
-    parts.push('原价')
-  }
-  if (s.resolved_at) parts.push('计价时刻 ' + fmtTimeAt(s.resolved_at))
-  return parts.join('；')
+  return pricingSourceText(row.pricing_snapshot, fmtTimeAt)
 }
 
 const pagination = computed(() => ({
@@ -2256,7 +2237,7 @@ onMounted(() => {
                  必须是普通 inline —— inline-block 会改变单元格行高
                  （ui-spec 第 10 条实测 41px → 49px），而 inline 盒子的
                  rect 宽度恰好就是文本自身的宽度。 -->
-            <span class="txt-cell tabular-nums"><template v-if="splitCostParts(fmtCost(record.estimated_cost, record.cost_currency)).tail">{{ splitCostParts(fmtCost(record.estimated_cost, record.cost_currency)).head }}<span class="num-tail">{{ splitCostParts(fmtCost(record.estimated_cost, record.cost_currency)).tail }}</span></template><template v-else>{{ fmtCost(record.estimated_cost, record.cost_currency) }}</template></span>
+            <span class="txt-cell tabular-nums" :class="{ 'is-unpriced': isUnpricedPricing(record.pricing_snapshot) }"><template v-if="splitCostParts(logCost(record)).tail">{{ splitCostParts(logCost(record)).head }}<span class="num-tail">{{ splitCostParts(logCost(record)).tail }}</span></template><template v-else>{{ logCost(record) }}</template></span>
           </template>
         </a-table-column>
         <!-- 速度列：每秒词元输出速度。只有一个含义 —— 输出词元 ÷ 首字后生成时段
@@ -2471,6 +2452,7 @@ onMounted(() => {
             <div v-for="(s, i) in current.retry_trail!.steps" :key="i" class="trail-row">
               <span class="trail-idx">{{ i + 1 }}</span>
               <span class="trail-ch">{{ s.channel_name || '#' + s.channel_id }}</span>
+              <span v-if="s.channel_key_id" :title="'上游密钥 #' + s.channel_key_id">{{ s.channel_key_name || '密钥 #' + s.channel_key_id }}</span>
               <span v-if="s.status_code" class="trail-code">{{ s.status_code }}</span>
               <span class="trail-err" :title="s.error">{{ s.error }}</span>
               <span v-if="s.usage && s.usage.total_tokens" class="trail-tokens">
@@ -2479,8 +2461,8 @@ onMounted(() => {
               <!-- 换渠道前的等待：只有「下一个候选打在同一台上游」才会有。
                    显示出来是为了让「有没有对同一上游连打」这件事可查 ——
                    那正是上游会判我们攻击的形态 -->
-              <span v-if="s.wait_before_ms" class="trail-wait" title="换到下一个渠道前的等待，避免对同一台上游连打">
-                等 {{ s.wait_before_ms }}ms 后换渠道
+              <span v-if="s.wait_before_ms" class="trail-wait" title="重试前等待，避免连续请求同一上游">
+                等 {{ s.wait_before_ms }}ms 后重试
               </span>
             </div>
           </div>
@@ -2522,8 +2504,8 @@ onMounted(() => {
           <!-- 与列表同一个规则（utils/money.ts 的 costText）。
                这里原来是 toFixed(8)：同一个数字，列表显示 ¥0.037510、
                详情显示 ¥0.03751000 —— 多出来的两位既不是精度也不是信息 -->
-          {{ costText(current.estimated_cost, current.cost_currency) }}
-          <a-tag v-if="current.usage_estimated" color="orange" style="margin-left: 6px">用量为估算值</a-tag>
+          <span v-if="isUnpricedPricing(current.pricing_snapshot)" class="unpriced-cost" title="该模型未匹配内置价格目录，本次费用未计算">未定价</span>
+          <template v-else>{{ logCostText(current) }}</template>
           <!-- 金额为什么是这个数：把当时生效的倍率与来源摊开，省得去猜 -->
           <a-tag v-if="costMultiplierTag(current).peak" color="orange" style="margin-left: 6px">
             {{ costMultiplierTag(current).peak }}
@@ -3565,4 +3547,7 @@ onMounted(() => {
   border-color: var(--color-primary);
 }
 
+/* 未定价快照（priced === false）显式标注，不混成 0 元 */
+.is-unpriced { color: var(--text-amber); }
+.unpriced-cost { color: var(--text-amber); font-weight: 600; }
 </style>

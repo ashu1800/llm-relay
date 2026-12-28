@@ -815,8 +815,8 @@ console.log('=== 渠道表单不拿过期快照覆盖 extra_config ===')
   )
   check(
     'openEdit 用拉到的结果校正 extra_config 相关字段',
-    /form\.default_model(_enabled)?\s*=/.test(body) && /form\.max_concurrency\s*=/.test(body),
-    '拉到了却不回填，慢性的键照样会在保存时被删掉',
+    /form\.max_concurrency\s*=/.test(body),
+    '拉到最新渠道后应回填仍由表单维护的 extra_config 字段',
   )
   // 竞态防护（第三轮审查 F-中1）：静态检查量不到时序，但能钉住「异步回填之前
   // 有没有先判断这次结果是否已过期」这个结构。快点点两条渠道时，先发出的响应
@@ -834,10 +834,11 @@ console.log('=== 渠道表单不拿过期快照覆盖 extra_config ===')
   )
   // buildExtraConfig 必须是「接收基底」的纯函数，而不是自己去读 editing.value ——
   // 后者就是这次缺陷的形状（它悄悄依赖一个可能过期的 ref）
+  const buildStart = src.indexOf('function buildExtraConfig')
+  const buildBody = buildStart >= 0 ? src.slice(buildStart, src.indexOf('\n}', buildStart) + 2) : ''
   check(
     'buildExtraConfig 的基底由参数传入，不自己读 editing.value',
-    /function buildExtraConfig\(\s*base\s*:/.test(src) &&
-      !/function buildExtraConfig[\s\S]{0,400}editing\.value/.test(src),
+    /function buildExtraConfig\(\s*base\s*:/.test(buildBody) && !/editing\.value/.test(buildBody),
     '从 editing.value 里取基底等于依赖一个可能过期的 ref，正是这次缺陷的根因',
   )
 }

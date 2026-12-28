@@ -22,49 +22,7 @@ import (
 	"llm-relay/internal/store"
 )
 
-// 写入路径：没传 = 不动（nil），空数组 = 清掉回落推导，非法值 = 丢掉。
-func TestNormalizeWhitelistSupportedEfforts(t *testing.T) {
-	mk := func(efforts *model.StringList) []whitelistItem {
-		return []whitelistItem{{PublicName: "m", Enabled: bptr(true), SupportedEfforts: efforts}}
-	}
-	empty := model.StringList{}
-	declared := model.StringList{"Max", "low", "max", "ultra"}
-
-	t.Run("没传时保持 nil（表示回落推导）", func(t *testing.T) {
-		rows, err := normalizeWhitelist(mk(nil))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if rows[0].SupportedEfforts != nil {
-			t.Errorf("没传 supported_efforts 时应是 nil，实际 %v", rows[0].SupportedEfforts)
-		}
-	})
-	t.Run("显式空数组归一成 nil", func(t *testing.T) {
-		rows, err := normalizeWhitelist(mk(&empty))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if rows[0].SupportedEfforts != nil {
-			t.Errorf("空数组应归一成 nil，实际 %v", rows[0].SupportedEfforts)
-		}
-	})
-	t.Run("大小写、重复、强度序与未知档位", func(t *testing.T) {
-		rows, err := normalizeWhitelist(mk(&declared))
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := []string(rows[0].SupportedEfforts)
-		want := []string{"low", "max", "ultra"}
-		if len(got) != len(want) {
-			t.Fatalf("得到 %v，期望 %v", got, want)
-		}
-		for i := range want {
-			if got[i] != want[i] {
-				t.Fatalf("得到 %v，期望 %v", got, want)
-			}
-		}
-	})
-}
+// 历史用户声明字段不再作为档位来源。
 
 // probeEffortData 是本用例写进测试库的那组渠道/白名单，返回释放函数。
 //
@@ -87,18 +45,15 @@ func probeEffortData(t *testing.T, db *gorm.DB) {
 		if err := db.Create(&ch).Error; err != nil {
 			t.Fatalf("建渠道 %s 失败: %v", name, err)
 		}
+		fixtureUpstreamKey(t, db, ch.ID)
 		for _, b := range bindings {
 			b.ChannelID = ch.ID
 			modelRows = append(modelRows, b)
 		}
 	}
 
-	b := func(public string, enabled bool, efforts ...string) model.ChannelModel {
-		row := model.ChannelModel{PublicName: public, UpstreamName: public, Enabled: enabled}
-		if len(efforts) > 0 {
-			row.SupportedEfforts = model.StringList(efforts)
-		}
-		return row
+	b := func(public string, enabled bool, _ ...string) model.ChannelModel {
+		return model.ChannelModel{PublicName: public, UpstreamName: public, Enabled: enabled}
 	}
 
 	// 同名模型挂在两条不同协议的渠道上：档位要取并集
@@ -142,7 +97,7 @@ func TestListModelsSupportedEfforts(t *testing.T) {
 			_ = sqlDB.Close()
 		}
 	})
-	if err := db.AutoMigrate(&model.Channel{}, &model.ChannelModel{}); err != nil {
+	if err := db.AutoMigrate(&model.ChannelKey{}, &model.Channel{}, &model.ChannelModel{}); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
 	probeEffortData(t, db)
@@ -205,10 +160,9 @@ func TestListModelsSupportedEfforts(t *testing.T) {
 		}
 	}
 
-	// anthropic（八档）∪ openai-chat（五档）= 八档
-	eq("eff-probe-shared", []string{"off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"})
-	// 显式声明优先于协议推导
-	eq("eff-probe-declared", []string{"off", "max"})
+	// 未在内置目录中标记为支持推理的模型，不暴露档位；旧数据库声明不再生效。
+	eq("eff-probe-shared", []string{})
+	eq("eff-probe-declared", []string{})
 	// 没有思考概念的协议：空数组
 	eq("eff-probe-embeddings", []string{})
 
@@ -223,5 +177,17 @@ func TestListModelsSupportedEfforts(t *testing.T) {
 	}
 	if raw.Object != "list" {
 		t.Errorf("顶层 object 应为 list，实际 %q", raw.Object)
+	}
+}
+
+func TestBuiltinEffortsUsesCatalogCapability(t *testing.T) {
+	if got := builtinEfforts("o3", model.ProtocolOpenAIChat); len(got) == 0 {
+		t.Fatal("内置目录中的 o3 应声明支持推理档位")
+	}
+	if got := builtinEfforts("gpt-4o", model.ProtocolOpenAIChat); len(got) != 0 {
+		t.Fatalf("普通模型不应输出推理档位，得到 %v", got)
+	}
+	if got := builtinEfforts("unlisted-model", model.ProtocolAnthropic); len(got) != 0 {
+		t.Fatalf("内置目录未识别的模型不应输出推理档位，得到 %v", got)
 	}
 }

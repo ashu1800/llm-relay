@@ -7,7 +7,6 @@ import {
   ReloadOutlined,
   DeleteOutlined,
   EditOutlined,
-  LinkOutlined,
   ThunderboltOutlined,
   CloudDownloadOutlined,
   WarningOutlined,
@@ -26,16 +25,26 @@ import { api } from '@/api/client'
 import { onLive } from '@/composables/useLive'
 import { useFormValidate } from '@/composables/useFormValidate'
 import { useDirtyClose } from '@/composables/useDirtyClose'
+import { usePopoverA11y } from '@/composables/usePopoverA11y'
 import { modalWidth } from '@/utils/modalWidth'
 import DataState from '@/components/DataState.vue'
 import EmptyState from '@/components/EmptyState.vue'
+import ChannelKeysEditor from '@/components/ChannelKeysEditor.vue'
+import {
+  type ChannelKeyDraft,
+  defaultKeyDraft,
+  keysPayload,
+  normaliseKeyDrafts,
+  sameUpstreamConfig,
+  testableModels,
+  validateKeysForSave
+} from '@/components/channelKeys'
 import ModelWhitelistEditor, { type WhitelistRow } from '@/components/ModelWhitelistEditor.vue'
 // Proxy 只用于代理下拉的选项类型
 import type { Proxy } from '@/api/types'
 import ChannelIcon from '@/components/ChannelIcon.vue'
 import ChannelLifeDot from '@/components/ChannelLifeDot.vue'
 import { PROTOCOLS, type Channel, type ChannelBinding } from '@/api/types'
-import { symbolOf } from '@/utils/money'
 import { fmtTime, pad2 } from '@/utils/fmtTime'
 import { emptyRate, pickRate } from '@/components/ChannelRateEditor.vue'
 // 本地搜索 + 客户端分页（四张管理表共用，判据在 components/tableTools.ts 有单测）
@@ -46,21 +55,14 @@ import { useBatchToggle } from '@/composables/useBatchToggle'
 // 触发按钮，焦点否则掉回 body（见 utils/focusRow 的说明）
 import { focusRowAction } from '@/utils/focusRow'
 
-// 记账币种：新增渠道默认人民币 —— 现在接的上游都按人民币开账单。
-// 数据列的默认值是美元（加列之前的历史行本就是美元口径），两者不一致是刻意的：
-// 一个管「老数据怎么读」，一个管「新渠道怎么填」，界面里会显式带着这个值提交。
-const CURRENCY_OPTIONS = [
-  { value: 'CNY', label: '¥ 人民币（CNY）' },
-  { value: 'USD', label: '$ 美元（USD）' }
-]
-
+// 渠道不再携带币种：新账目统一按内置 USD 目录计价。
 type ChannelRow = Channel & {
   models?: string[]
   model_count?: number
-  /** 白名单里还没配价的条数（由服务端按与计价引擎相同的判据算出） */
+  /** 未定价白名单条数（由服务端按内置目录匹配计算） */
   unpriced_count?: number
-  /** 「默认模型映射」指定的模型名；空表示没开。由服务端按与路由相同的判据算出 */
-  fallback_model?: string
+  keys?: ChannelKeyDraft[]
+  key_count?: number
 }
 
 const loading = ref(false)
@@ -146,63 +148,57 @@ function confirmBatchDisable() {
   })
 }
 
-/**
- * API Key 那一格的行内标签（2026-10-11）。
- *
- * 「有没有配过密钥」由列表下发的 api_key_hint 回答（见模板里的说明，
- * 后端只在真的保存过密钥时才写它）。已配过就把掩码写进标签 ——
- * 用户因此能确认上次填的是哪一把，而不是只看到一句「留空表示不修改」。
- */
-const apiKeyLabel = computed(() => {
-  if (!editing.value) return 'API Key'
-  const hint = editing.value.api_key_hint
-  // 掩码是 MaskKey 的产物；极端短的密钥它会返回 "****"，那时不加括注
-  return hint && hint !== '****' ? 'API Key（已保存 ' + hint + '，留空表示不修改）' : 'API Key（留空表示不修改）'
-})
-
 const modalOpen = ref(false)
-const editing = ref<Channel | null>(null)
+const editing = ref<ChannelRow | null>(null)
 const saving = ref(false)
 
-// 白名单回填是否还欠着：openEdit 的异步拉取失败时置位，save() 保存前据此重拉。
-// 不做这一步的话，失败后 form.models 是空表 —— 直接保存会被
-// 「请至少填一个模型」拦住，用户在空表上手工补模型名再保存，
-// 则会把库里已有的模型和价格整个覆盖丢
-const modelsStale = ref(false)
+// 渠道图标选择器：图标按钮贴在渠道名称输入框左侧，弹出紧凑面板编辑图标。
+// 关闭主弹窗时同步合上，避免 teleport 到 body 的弹层留在页面上。
+const iconPanelOpen = ref(false)
+const iconBtn = ref<HTMLElement | null>(null)
+const iconPanel = ref<HTMLElement | null>(null)
+usePopoverA11y({
+  open: iconPanelOpen,
+  trigger: iconBtn,
+  panel: iconPanel
+})
+watch(modalOpen, (open) => {
+  if (!open) iconPanelOpen.value = false
+})
 
-const bindOpen = ref(false)
-const bindChannel = ref<ChannelRow | null>(null)
-// 抽屉里编辑的是整张白名单，点保存时整表提交
-const bindItems = ref<WhitelistRow[]>([])
-const bindSaving = ref(false)
+// 渠道、模型与凭据整份提交，必须全部读完才能编辑。
+const editLoading = ref(false)
+const editError = ref('')
 
 const form = reactive({
   name: '',
   protocol: 'openai-chat',
   base_url: '',
-  currency: 'CNY',
-  api_key: '',
-  enabled: true,
-  // 出站代理：0 = 直连。模型条目上还能单独覆盖（见白名单里的「代理」列）
+  keys: [defaultKeyDraft()] as ChannelKeyDraft[],
+  // 出站代理：0 = 直连，所有模型共用
   proxy_id: 0,
   // 渠道图标：data URI / 图片地址 / 一两个字符，空表示用默认图标
   icon: '',
   // 单渠道并发上限。新建时给 10：不限并发会让一条渠道把上游打满，
   // 而用户多半没意识到「不限」就是当前的行为
   max_concurrency: 10,
-  // 默认模型映射：打开后，白名单没精确命中的请求一律改用 default_model
-  // 发给上游。客户端换模型名（Claude Code 换个版本号）就不必回来改配置。
-  // 存在 extra_config 里（见 nextExtraConfig），与 max_concurrency 同一套路
-  default_model_enabled: false,
-  default_model: '',
   // 白名单随渠道一起提交：新建渠道时就把「能跑哪些模型」填完
   models: [] as WhitelistRow[]
 })
 
-// 代理列表：渠道表单与白名单里的「代理」列共用
+// 渠道出站代理列表
 const proxies = ref<Proxy[]>([])
 
+const showKeyErrors = ref(false)
 const title = computed(() => (editing.value ? '编辑渠道' : '新建渠道'))
+// 表单的地址/协议/代理是否与已保存渠道一致：只有未改时探测才能走 GET ?key_id= 保存凭据
+const savedConfigUnchanged = computed(() =>
+  !!editing.value &&
+  sameUpstreamConfig(
+    { base_url: form.base_url, protocol: form.protocol, proxy_id: form.proxy_id },
+    { base_url: editing.value.base_url, protocol: editing.value.protocol, proxy_id: editing.value.proxy_id }
+  )
+)
 
 // ---- 表单校验（2026-09-24 UI 审评补）----
 //
@@ -215,7 +211,7 @@ const title = computed(() => (editing.value ? '编辑渠道' : '新建渠道'))
 //   · 格式类约束（必填、URL 形态）交给 rules —— 失焦即校验，错误就显示在字段下方；
 //   · 需要跨字段判断的（白名单非空、兜底模型必须在白名单里）留在 save() 里，
 //     它们不是「这个框填错了」，给字段挂红框反而指错了地方；
-//   · 值域固定、不可能为空的（上游协议、记账币种）只在模板上留 required 星号，
+//   · 值域固定、不可能为空的（上游协议）只在模板上留 required 星号，
 //     不进 rules —— 详见模板里那两处的注释。
 const formRef = ref<FormInstance>()
 
@@ -280,10 +276,13 @@ async function load() {
 }
 
 function openCreate() {
+  showKeyErrors.value = false
   // 作废路上还没回来的回填请求：新建表单此刻是一张空表，被上一个渠道的
   // 数据填上就变成「顶着新渠道的名字、用着旧渠道的白名单」去建渠道
   openSeq++
   editing.value = null
+  editLoading.value = false
+  editError.value = ''
   blankForm()
   modalOpen.value = true
   dirty.markClean()
@@ -296,16 +295,12 @@ function blankForm() {
     name: '',
     protocol: 'openai-chat',
     base_url: '',
-    currency: 'CNY',
-    api_key: '',
+    keys: [defaultKeyDraft()] as ChannelKeyDraft[],
     proxy_id: 0,
     icon: '',
     max_concurrency: 10,
-    enabled: true,
-    default_model_enabled: false,
-    default_model: '',
     models: [
-      { public_name: '', upstream_name: '', enabled: true, supported_efforts: [], ...emptyRate() }
+      { public_name: '', upstream_name: '', enabled: true, ...emptyRate() }
     ]
   })
 }
@@ -321,26 +316,14 @@ const dirty = useDirtyClose({
     openSeq++
     editing.value = null
     blankForm()
-    modelsStale.value = false
-  }
-})
-
-// 白名单抽屉的防误关。抽屉里是一张可编辑的表（七个格子 × N 行），
-// 改动量同样不小，待遇与弹窗一致
-const bindDirty = useDirtyClose({
-  open: bindOpen,
-  snapshot: () => JSON.stringify(bindItems.value),
-  onDiscard: () => {
-    bindChannel.value = null
-    bindItems.value = []
+    editLoading.value = false
+    editError.value = ''
   }
 })
 
 // bindingRows 把接口返回的白名单行转成表单行。
 // 倍率与时段规则必须一起带上：编辑一次渠道再保存，提交的就是这张表，
-// 漏掉它们等于把用户配好的倍率全部清零。档位同理（supported_efforts）——
-// 漏了它，编辑一次渠道就会把逐模型配好的思考档位全部抹回「按协议推导」，
-// 而界面上只是那一格显示回「自动」，看不出是被清掉的。
+// 漏掉它们等于把用户配好的倍率全部清零。思考档位来自内置目录，不随表单提交。
 //
 // 2026-10-27：单价已迁到模型级，这里不再搬价格字段 —— 搬了反而是错的
 // （白名单行上已经没有那些列）。
@@ -349,8 +332,6 @@ function bindingRows(items: ChannelBinding[]): WhitelistRow[] {
     public_name: b.public_name,
     upstream_name: b.upstream_name === b.public_name ? '' : b.upstream_name,
     enabled: b.enabled,
-    proxy_id: b.proxy_id || 0,
-    supported_efforts: [...(b.supported_efforts || [])],
     ...pickRate(b)
   }))
 }
@@ -360,7 +341,6 @@ interface UpstreamPreset {
   label: string
   protocol: string
   base_url: string
-  currency: 'CNY' | 'USD'
   icon: string
   models: { public_name: string; upstream_name: string }[]
 }
@@ -368,10 +348,9 @@ interface UpstreamPreset {
 const UPSTREAM_PRESETS: UpstreamPreset[] = [
   {
     name: 'DeepSeek 官方',
-    label: '🐳 DeepSeek 官方',
+    label: 'DeepSeek 官方',
     protocol: 'openai-chat',
     base_url: 'https://api.deepseek.com/v1',
-    currency: 'CNY',
     icon: 'https://api.deepseek.com/favicon.ico',
     models: [
       { public_name: 'deepseek-chat', upstream_name: 'deepseek-chat' },
@@ -380,10 +359,9 @@ const UPSTREAM_PRESETS: UpstreamPreset[] = [
   },
   {
     name: 'SiliconFlow 硅基流动',
-    label: '⚡ 硅基流动',
+    label: '硅基流动',
     protocol: 'openai-chat',
     base_url: 'https://api.siliconflow.cn/v1',
-    currency: 'CNY',
     icon: 'https://siliconflow.cn/favicon.ico',
     models: [
       { public_name: 'deepseek-ai/DeepSeek-V3', upstream_name: 'deepseek-ai/DeepSeek-V3' },
@@ -393,10 +371,9 @@ const UPSTREAM_PRESETS: UpstreamPreset[] = [
   },
   {
     name: 'Google Gemini',
-    label: '💎 Google Gemini',
-    protocol: 'gemini',
+    label: 'Google Gemini',
+    protocol: 'gemini-generateContent',
     base_url: 'https://generativelanguage.googleapis.com',
-    currency: 'USD',
     icon: 'https://www.gstatic.com/lamda/images/favicon_v1_150160cddff7f294ce30.svg',
     models: [
       { public_name: 'gemini-2.5-pro', upstream_name: 'gemini-2.5-pro' },
@@ -405,10 +382,9 @@ const UPSTREAM_PRESETS: UpstreamPreset[] = [
   },
   {
     name: 'OpenRouter',
-    label: '🟣 OpenRouter',
+    label: 'OpenRouter',
     protocol: 'openai-chat',
     base_url: 'https://openrouter.ai/api/v1',
-    currency: 'USD',
     icon: 'https://openrouter.ai/favicon.ico',
     models: [
       { public_name: 'deepseek/deepseek-r1', upstream_name: 'deepseek/deepseek-r1' },
@@ -417,10 +393,9 @@ const UPSTREAM_PRESETS: UpstreamPreset[] = [
   },
   {
     name: 'OpenAI 官方',
-    label: '🤖 OpenAI 官方',
+    label: 'OpenAI 官方',
     protocol: 'openai-chat',
     base_url: 'https://api.openai.com/v1',
-    currency: 'USD',
     icon: 'https://openai.com/favicon.ico',
     models: [
       { public_name: 'gpt-4o', upstream_name: 'gpt-4o' },
@@ -430,10 +405,9 @@ const UPSTREAM_PRESETS: UpstreamPreset[] = [
   },
   {
     name: 'Anthropic 官方',
-    label: '🌲 Anthropic 官方',
-    protocol: 'anthropic',
+    label: 'Anthropic 官方',
+    protocol: 'anthropic-messages',
     base_url: 'https://api.anthropic.com',
-    currency: 'USD',
     icon: 'https://anthropic.com/favicon.ico',
     models: [
       { public_name: 'claude-3-7-sonnet-20250219', upstream_name: 'claude-3-7-sonnet-20250219' },
@@ -443,24 +417,21 @@ const UPSTREAM_PRESETS: UpstreamPreset[] = [
 ]
 
 function applyUpstreamPreset(p: UpstreamPreset) {
-  if (!form.name || form.name === '新渠道') {
+  if (!form.name || form.name === '新渠道' || UPSTREAM_PRESETS.some(item => item.name === form.name)) {
     form.name = p.name
   }
   form.protocol = p.protocol
   form.base_url = p.base_url
-  form.currency = p.currency
   if (p.icon) form.icon = p.icon
   if (p.models && p.models.length > 0) {
     form.models = p.models.map((m) => ({
       public_name: m.public_name,
       upstream_name: m.upstream_name,
       enabled: true,
-      proxy_id: 0,
-      supported_efforts: [],
       ...emptyRate()
     }))
   }
-  message.success(`已应用「${p.name}」模版配置`)
+  message.success(`已应用「${p.name}」模板配置`)
 }
 
 function onBaseUrlBlur() {
@@ -486,75 +457,48 @@ function onBaseUrlBlur() {
 let openSeq = 0
 
 async function openEdit(row: ChannelRow) {
+  showKeyErrors.value = false
   const seq = ++openSeq
-  // 先按传入的 row 立刻把表单填上（弹窗不能等网络），再用刚拉到的数据校正。
+  // 先打开弹窗展示加载态，三份最新数据都到齐后才显示可编辑的表单。
   //
   // 为什么要校正：extra_config 是**整块覆盖**提交的，而 row 是 rows.value 里的
   // 快照 —— 它可能是几分钟前 load() 拿到的。用过期快照回填，保存时就会把
-  // 期间由别处写进去的键（自定义请求头、默认模型映射…）静默删掉。
-  // 2026-09-20 实测踩到：配好的默认模型映射「过一会儿自己没了」，
-  // 根因就是打开弹窗时用的还是「那条渠道还没配兜底」的旧快照。
+  // 期间由别处写进去的键（自定义请求头等）静默删掉。
   editing.value = row
-  Object.assign(form, {
-    name: row.name,
-    protocol: row.protocol,
-    base_url: row.base_url,
-    // 老渠道（加列前建的）读回来是 USD：那正是它们价格数字的口径
-    currency: row.currency || 'USD',
-    api_key: '',
-    enabled: row.enabled,
-    proxy_id: row.proxy_id || 0,
-    icon: row.icon || '',
-    // 没配过并发上限的渠道读出来是 0（不限制），如实显示 ——
-    // 强行显示成 10 会让用户以为它一直是 10
-    max_concurrency: Number((row.extra_config as any)?.max_concurrency) || 0,
-    // 开关状态必须从 extra_config 反读，不能用列表接口回的那个
-    // fallback_model 反推：那个字段只在「开关开着且模型名有效」时非空，
-    // 拿它反推会让「开着但还没填名字」的渠道显示成关闭，用户点保存就把它关了
-    default_model_enabled: (row.extra_config as any)?.default_model_enabled === true,
-    default_model: String((row.extra_config as any)?.default_model || ''),
-    models: [] as WhitelistRow[]
-  })
-  modelsStale.value = false
+  blankForm()
+  editError.value = ''
+  editLoading.value = true
   modalOpen.value = true
-
-  // 拉最新数据校正表单：渠道整行 + 白名单一次拿全。
-  // 原来只拉白名单、extra_config 沿用快照，于是快照一过期就会误删配置。
+  dirty.markClean()
   try {
-    const [listRes, modelsRes] = await Promise.all([
+    const [listRes, modelsRes, keysRes] = await Promise.all([
       api.get<{ items: ChannelRow[] }>('/channels'),
-      api.get<{ items: ChannelBinding[] }>('/channels/' + row.id + '/models')
+      api.get<{ items: ChannelBinding[] }>('/channels/' + row.id + '/models'),
+      api.get<{ items: ChannelKeyDraft[] }>('/channels/' + row.id + '/keys')
     ])
     // 等这一趟的工夫里用户可能已经切到别的渠道（或点了新建）：这次的结果
     // 已经过期，写回去就是把 A 的配置盖在 B 的表单上（见 openSeq 的注释）
     if (seq !== openSeq) return
     const fresh = (listRes.items || []).find((c) => c.id === row.id)
-    if (fresh) {
-      // 只校正 extra_config 相关的三项：其余字段用户在弹窗里的输入不该被
-      // 这次异步回填冲掉（拉取期间他可能已经改了名字）。extra_config 这三项
-      // 在弹窗里是独立控件，用户来不及在几百毫秒内改完再被冲掉
-      editing.value = fresh
-      const ec: any = fresh.extra_config || {}
-      form.max_concurrency = Number(ec.max_concurrency) || 0
-      form.default_model_enabled = ec.default_model_enabled === true
-      form.default_model = String(ec.default_model || '')
+    if (!fresh) throw new Error('渠道已不存在，请刷新列表')
+    if (!Array.isArray(modelsRes.items) || !Array.isArray(keysRes.items)) {
+      throw new Error('模型或密钥列表不完整')
     }
-    form.models = bindingRows(modelsRes.items || [])
-    modelsStale.value = false
-    // 基线在**异步回填之后**才记：回填本身会写 form.models，若在打开弹窗时
-    // 就记基线，这段回填会被判成「用户改过」，一按 X 就冒出确认框
+    editing.value = fresh
+    form.name = fresh.name
+    form.protocol = fresh.protocol
+    form.base_url = fresh.base_url
+    form.proxy_id = fresh.proxy_id || 0
+    form.icon = fresh.icon || ''
+    form.max_concurrency = Number(fresh.extra_config?.max_concurrency) || 0
+    form.models = bindingRows(modelsRes.items)
+    form.keys = normaliseKeyDrafts(keysRes.items)
     dirty.markClean()
   } catch (e: any) {
-    // 过期请求的失败也一并咽掉：为一次早已作废的读取弹报错、还把 stale 标记
-    // 打到当前这张表上，会把用户从正在编辑的渠道里带偏
     if (seq !== openSeq) return
-    // 回填失败不能只弹个提示：form.models 此刻是空表，用户直接保存会被
-    // 「请至少填一个模型」拦住；在空表上手工补模型名再保存则覆盖丢全部配置。
-    // 置 stale 标记，由 save() 在保存前重拉一次 —— 文案说的重试是真的会做
-    modelsStale.value = true
-    message.error('读取渠道最新配置失败：' + e.message + '（保存时会自动重试一次）')
-    // 回填失败也要记基线：此刻表里是一张空白名单，用户接下来看到什么就是什么
-    dirty.markClean()
+    editError.value = '读取渠道配置失败：' + e.message
+  } finally {
+    if (seq === openSeq) editLoading.value = false
   }
 }
 
@@ -565,8 +509,6 @@ function whitelistPayload(): WhitelistRow[] | null {
       public_name: r.public_name.trim(),
       upstream_name: r.upstream_name.trim(),
       enabled: r.enabled,
-      proxy_id: r.proxy_id || 0,
-      supported_efforts: [...(r.supported_efforts || [])],
       ...pickRate(r)
     }))
     .filter((r) => r.public_name || r.upstream_name)
@@ -585,17 +527,13 @@ function whitelistPayload(): WhitelistRow[] | null {
   return rows
 }
 
-// nextExtraConfig 在原有扩展配置上只改我们这两个字段。
+// buildExtraConfig 在原有扩展配置上只改并发上限。
 //
 // 单独提交一个 { max_concurrency } 会把 headers 等键整体覆盖掉 ——
 // 「改个并发把自定义请求头弄没了」是那种当场看不出、过几天才发作的问题。
 //
 // **base 必须传「刚拉下来的最新值」，不能沿用编辑弹窗打开时的快照。**
-// 用快照就出过事（2026-09-20 实测）：用户打开页面后，我在弹窗里配好兜底映射，
-// 用户在别处改了白名单、回来编辑渠道并保存 —— 那一保存用的是**旧快照**，
-// 里面没有 default_model，nextExtraConfig 于是把库里刚配好的兜底配置
-// 整个覆盖掉了（服务端只看到 extra_config 里没有那几个键，如实照写）。
-// 表现是「配好的兜底过一会儿自己没了」，而且每次编辑别的渠道都可能重演。
+// extra_config 只保留当前表单维护的并发字段；旧 default_model 键由后端兼容层剥离。
 function buildExtraConfig(base: Record<string, unknown> | null | undefined): Record<string, unknown> {
   const extra: Record<string, unknown> = { ...(base || {}) }
   if (form.max_concurrency > 0) {
@@ -603,87 +541,39 @@ function buildExtraConfig(base: Record<string, unknown> | null | undefined): Rec
   } else {
     delete extra.max_concurrency
   }
-  // 开关关着时两个键一起删掉，而不是只删模型名：留下一个
-  // default_model_enabled:true 而名字为空的组合，路由侧虽然也认作「没开」
-  // （见 relay.ChannelDefaultModel），但那是个「配了不生效」的状态，
-  // 日后有人只改名字不看开关就会被绕进去
-  if (form.default_model_enabled && form.default_model.trim()) {
-    extra.default_model_enabled = true
-    extra.default_model = form.default_model.trim()
-  } else {
-    delete extra.default_model_enabled
-    delete extra.default_model
-  }
   return extra
 }
 
-// fallbackModelOptions 是「默认模型映射」下拉的选项：只列启用中的白名单条目。
-//
-// 只取启用中的，是因为兜底靠 channel_models.public_name 精确匹配来落地
-// （见 relay.Router.queryCandidates 的 JOIN），停用的条目匹配不上 ——
-// 列出来等于给用户一个选了就失效的选项。
-const fallbackModelOptions = computed(() =>
-  form.models
-    .filter((m) => m.enabled && m.public_name.trim())
-    .map((m) => ({ value: m.public_name.trim(), label: m.public_name.trim() }))
-)
+// 模型必须命中渠道白名单才会路由。
 
 async function save() {
-  // 先过格式校验（必填 + 地址形态），错误直接显示在字段下方。
-  // 这条**必须**排在 base_url 的其余用法之前 —— 后面的白名单重拉、
-  // 兜底模型检查都假定这张表单至少是「填完整的」
-  if (!(await validateForm())) return
-  // 上次回填失败过的，保存前重拉一次白名单（必须先于 whitelistPayload：
-  // 重拉会改写 form.models）。重拉再失败就拦下保存 —— 用一张没读到内容
-  // 的表去覆盖库里完整的白名单，比「晚点再保存」糟糕得多
-  if (editing.value && modelsStale.value) {
-    try {
-      const res = await api.get<{ items: ChannelBinding[] }>('/channels/' + editing.value.id + '/models')
-      form.models = bindingRows(res.items || [])
-      modelsStale.value = false
-      message.info('白名单已重新读取，请核对面板中的内容')
-    } catch (e: any) {
-      message.error('白名单此前读取失败，保存前重试仍失败：' + e.message + '；为避免覆盖丢已有配置，本次未保存')
-      return
-    }
-  }
+  if (saving.value || editLoading.value || editError.value) return
+  const seq = openSeq
+  if (!(await validateForm()) || seq !== openSeq || saving.value) return
+  showKeyErrors.value = true
   const models = whitelistPayload()
   if (!models) return
   if (!models.length) {
     message.warning('请至少填一个模型：没有白名单的渠道不会参与任何路由')
     return
   }
-  // 默认模型映射的三个必填关系（后端也会拦，但等一个来回再报错体验差得多）：
-  // 开关开着必须有模型名；指定的模型必须在白名单里且**启用中** ——
-  // 兜底请求靠它去匹配白名单行（路由还要求那一行启用），配不上就不会生效，
-  // 那正是本功能要消灭的「配了没反应」。「选好兜底目标、再回白名单把那一行
-  // 停用」在同一张表单里就会发生，下拉框只列启用行防不住这一步
-  const defaultModel = form.default_model.trim()
-  if (form.default_model_enabled && !defaultModel) {
-    message.warning('开了「默认模型映射」就要选一个默认模型：不选的话这个开关不会生效')
-    return
-  }
-  if (defaultModel && !models.some((m) => m.public_name === defaultModel)) {
-    message.warning('默认模型「' + defaultModel + '」不在白名单里：请先把它加进白名单')
-    return
-  }
-  if (defaultModel && !models.some((m) => m.public_name === defaultModel && m.enabled)) {
-    message.warning('默认模型「' + defaultModel + '」在白名单里但已停用：停用的模型不参与兜底，请启用那一行或另选')
+  const keyError = validateKeysForSave(form.keys, models.map((m) => m.public_name))
+  if (keyError) {
+    await nextTick()
+    document.querySelector('.channel-edit-modal .key-error')?.scrollIntoView({ block: 'center' })
+    message.warning(keyError)
     return
   }
   saving.value = true
   try {
-    // extra_config 的基底用 editing.value 上的那一份 —— 它在 openEdit 时
-    // 已经被**最新的**渠道数据校正过（见那里的注释），不是过期快照。
+  // extra_config 的基底用 editing.value 上的那一份 —— 它在 openEdit 时
+  // 已经被**最新的**渠道数据校正过（见那里的注释），不是过期快照。
     // 保存前不再重复拉一次：那次拉取与本函数是同一个事件循环里的两个动作，
     // 中间没有用户操作窗口，多打一次请求换不来更新的数据
     const payload: Record<string, unknown> = {
       name: form.name.trim(),
       protocol: form.protocol,
       base_url: form.base_url.trim(),
-      // 币种总是跟着提交：漏了它，改一次渠道就会把币种打回默认值
-      currency: form.currency,
-      enabled: form.enabled,
       proxy_id: form.proxy_id || 0,
       // 总是带上：空字符串的语义是「清空图标，回到默认」，
       // 不传的话用户就没法把自定义图标去掉
@@ -691,9 +581,9 @@ async function save() {
       // extra_config 里有别的键（自定义请求头等），必须整个带着走，
       // 否则改一次并发就把它们抹掉了
       extra_config: buildExtraConfig((editing.value?.extra_config as any) || {}),
-      models
+      models,
+      keys: keysPayload(form.keys)
     }
-    if (form.api_key) payload.api_key = form.api_key
     if (editing.value) {
       await api.put('/channels/' + editing.value.id, payload)
       message.success('更新成功')
@@ -701,7 +591,11 @@ async function save() {
       await api.post('/channels', payload)
       message.success('创建成功')
     }
-    modalOpen.value = false
+    if (seq === openSeq) {
+      modalOpen.value = false
+      blankForm()
+      dirty.markClean()
+    }
     await load()
   } catch (e: any) {
     message.error(e.message)
@@ -793,6 +687,7 @@ async function fetchIcon() {
     if (res.ok) {
       form.icon = res.icon
       message.success('已获取图标，保存后生效')
+      iconPanelOpen.value = false
     } else {
       modal.warning({ title: '没能从上游取到图标', content: res.error || '未知原因', width: modalWidth(520) })
     }
@@ -814,27 +709,54 @@ interface ChannelTestResult {
   latency_ms: number
   model?: string
   upstream_model?: string
+  key_id?: number
+  protocol?: string
   reply?: string
   finish_reason?: string
   error?: string
 }
 
-// ---- 测试连通性：先选模型，再测 ----
+// ---- 测试连通性：先选凭据与模型，再测 ----
 //
-// 后端本来就支持按模型测（payload.model，留空才取白名单第一条），但界面上
-// 一直是「点按钮 → 直接测第一条」：白名单里有多个模型时用户没法决定用哪个，
-// 而不同模型的可用性可能天差地别（推理型 vs 普通型、不同上游名）。
-// 现在点测试按钮先弹小窗：选模型（必选，默认第一条启用的，与老行为一致）、
-// 可选自定义提示词，再开始测。模型下拉只列**启用中**的条目 ——
-// 停用的条目测了也不作数。
+// 测试必须能指定上游密钥（POST /channels/:id/test { key_id, model, prompt }）：
+// 多密钥渠道里不同密钥的模型范围不同，不选凭据就说不清测的是哪一把。
+// 模型下拉跟着所选凭据范围收窄（models:[] = 全部启用模型），与后端
+// pickTestBinding 同口径；选「自动」时后端按优先级挑启用密钥。
 const testModal = ref({
   open: false,
   row: null as ChannelRow | null,
+  keyId: 0,
+  keys: [] as ChannelKeyDraft[],
+  bindings: [] as string[],
   model: '',
   prompt: '',
   options: [] as string[],
   loadingModels: false,
 })
+
+const testKeyChoices = computed(() => {
+  const list = [{ value: 0, label: '自动（按优先级选启用密钥）' }]
+  for (const k of testModal.value.keys || []) {
+    const id = Number(k.id) || 0
+    if (id <= 0) continue
+    const name = (k.name || '').trim() || '未命名密钥'
+    const parts = [name, protocolLabel(k.protocol || testModal.value.row?.protocol || '')]
+    if (k.enabled === false) parts.push('停用')
+    if ((Number(k.cooldown_ms) || 0) > 0) {
+      parts.push('加载时冷却 ' + Math.ceil(Number(k.cooldown_ms) / 1000) + 's')
+    }
+    parts.push((k.models || []).length ? '限定 ' + (k.models || []).length + ' 个模型' : '全部模型')
+    list.push({ value: id, label: parts.join(' · ') })
+  }
+  return list
+})
+
+function applyTestKey(keyId: number) {
+  const m = testModal.value
+  m.keyId = Number(keyId) || 0
+  m.options = testableModels(m.bindings, m.keys, m.keyId)
+  if (!m.options.some((x) => x === m.model)) m.model = m.options[0] || ''
+}
 
 const latestPings = ref<Record<number, { latency: number; ok: boolean }>>({})
 
@@ -849,25 +771,45 @@ async function openTest(row: ChannelRow) {
     message.info('上一项测试还在进行中，请稍候')
     return
   }
-  testModal.value = { open: true, row, model: '', prompt: '', options: [], loadingModels: true }
+  testModal.value = {
+    open: true,
+    row,
+    keyId: 0,
+    keys: normaliseKeyDrafts(row.keys || []),
+    bindings: [],
+    model: '',
+    prompt: '',
+    options: [],
+    loadingModels: true
+  }
+  const opened = testModal.value
   try {
-    const res = await api.get<{ items: ChannelBinding[] }>('/channels/' + row.id + '/models')
-    const enabled = (res.items || []).filter((b) => b.enabled)
-    testModal.value.options = enabled.map((b) => b.public_name)
-    // 默认第一条启用的：与后端「留空取第一条」的老行为对齐
-    testModal.value.model = enabled[0]?.public_name || ''
+    const [modelsRes, keysRes] = await Promise.all([
+      api.get<{ items: ChannelBinding[] }>('/channels/' + row.id + '/models'),
+      api.get<{ items: ChannelKeyDraft[] }>('/channels/' + row.id + '/keys')
+    ])
+    // 弹窗在拉取期间被关掉/换了一行：旧结果不能再写到当前弹窗上
+    if (testModal.value !== opened || !opened.open) return
+    const enabled = (modelsRes.items || []).filter((b) => b.enabled).map((b) => b.public_name)
+    const keys = normaliseKeyDrafts(keysRes.items || [])
+    testModal.value.bindings = enabled
+    testModal.value.keys = keys
+    testModal.value.options = testableModels(enabled, keys, 0)
+    testModal.value.model = testModal.value.options[0] || ''
   } catch (e: any) {
-    message.error(e.message)
-    testModal.value.open = false
+    if (testModal.value === opened && opened.open) {
+      message.error(e.message)
+      testModal.value.open = false
+    }
   } finally {
-    testModal.value.loadingModels = false
+    if (testModal.value === opened) opened.loadingModels = false
   }
 }
 
 async function runTest() {
   const m = testModal.value
   const row = m.row
-  if (!row || !m.model) return
+  if (!row || m.loadingModels || !m.options.includes(m.model)) return
   // 只挡同一行：原来用 if (testingId.value) return 会让「A 行在测时点 B 行」
   // 被静默吞掉 —— 按钮看起来点了没反应。现在 B 行按钮是 disabled 的，
   // 这里再兜一层只防同一行的重复提交。
@@ -879,9 +821,12 @@ async function runTest() {
   testingId.value = row.id
   try {
     const res = await api.post<ChannelTestResult>('/channels/' + row.id + '/test', {
+      key_id: m.keyId || 0,
       model: m.model,
-      prompt: m.prompt.trim() || undefined,
+      prompt: m.prompt.trim()
     })
+    const tested = m.keys.find(k => k.id === res.key_id)
+    const detail = [tested?.name, protocolLabel(res.protocol || tested?.protocol || row.protocol)].filter(Boolean).join(' · ')
     // 停用的渠道也允许测：排查与「先调好再启用」都要用到。
     // 但必须说清楚这次成功不等于已经生效，否则会以为改完就能用了
     const disabledHint = row.enabled ? null : '这条渠道当前是停用状态，测通也不会参与路由；要让它生效请点「启用」'
@@ -890,6 +835,7 @@ async function runTest() {
       modal.success({
         title: row.name + ' 连通正常（' + res.latency_ms + ' ms）',
         content: h('div', [
+          h('div', '上游：' + detail),
           h('div', '模型：' + (res.model || '-') + (res.upstream_model && res.upstream_model !== res.model ? ' → ' + res.upstream_model : '')),
           h('div', res.reply
             ? '回复：' + res.reply
@@ -906,8 +852,8 @@ async function runTest() {
       latestPings.value[row.id] = { latency: 0, ok: false }
       modal.error({
         title: row.name + ' 连通失败' + (res.status_code ? '（HTTP ' + res.status_code + '）' : ''),
-        content: res.error || '未知错误',
-        width: 560
+        content: h('div', [h('div', '上游：' + detail), h('div', res.error || '未知错误')]),
+        width: modalWidth(560)
       })
     }
     // 后端会把这次结果写进 health_status，列表要跟着刷新
@@ -1035,67 +981,45 @@ async function toggleChannel(row: ChannelRow, next: boolean) {
   }
 }
 
-async function openBindings(row: ChannelRow) {
-  bindChannel.value = row
-  bindOpen.value = true
-  await loadBindings()
-  // 基线在拉取回来之后才记（同 openEdit：回填不该被算成用户改动）
-  bindDirty.markClean()
-}
-
-async function loadBindings() {
-  if (!bindChannel.value) return
-  try {
-    const res = await api.get<{ items: ChannelBinding[] }>('/channels/' + bindChannel.value.id + '/models')
-    bindItems.value = bindingRows(res.items || [])
-  } catch (e: any) {
-    message.error(e.message)
-  }
-}
-
-// 整表提交而不是逐条增删：一张表改完一次保存，
-// 不会出现「删了两条加了一条只生效一半」的中间状态
-async function saveBindings() {
-  if (!bindChannel.value) return
-  const items = bindItems.value
-    .map((r) => ({
-      public_name: r.public_name.trim(),
-      upstream_name: r.upstream_name.trim() || r.public_name.trim(),
-      enabled: r.enabled,
-      proxy_id: r.proxy_id || 0,
-      supported_efforts: [...(r.supported_efforts || [])],
-      ...pickRate(r)
-    }))
-    .filter((r) => r.public_name)
-  if (!items.length) {
-    message.warning('白名单不能为空：没有模型的渠道不会参与任何路由')
-    return
-  }
-  const names = items.map((r) => r.public_name)
-  if (new Set(names).size !== names.length) {
-    message.warning('模型白名单里有重复的对外名')
-    return
-  }
-  bindSaving.value = true
-  try {
-    await api.put('/channels/' + bindChannel.value.id + '/models', { items })
-    message.success('白名单已保存')
-    await loadBindings()
-    // 保存成功后把基线复位（2026-10-11）：否则「保存 → 顺手按 Esc」会弹
-    // 「放弃未保存的改动？」—— 刚刚明明保存成功了，用户会怀疑自己没存上，
-    // 或者以为系统在骗他。基线的语义是「相对上次落库有没有改动」，
-    // 落库了就该重记一次。
-    bindDirty.markClean()
-    await load()
-  } catch (e: any) {
-    message.error(e.message)
-  } finally {
-    bindSaving.value = false
-  }
-}
-
 // protocolLabel 把协议常量显示成选项里的中文/英文名，
 // 列表里直接摊开 anthropic-messages 这种常量对用户没有意义
+function keyCountOf(row: ChannelRow): number {
+  return Number(row.key_count) || (row.keys || []).length || 0
+}
+
+function keyCoolingMs(row: ChannelRow): number {
+  let ms = 0
+  for (const k of row.keys || []) ms = Math.max(ms, Number(k.cooldown_ms) || 0)
+  return ms
+}
+
+function keyListTip(row: ChannelRow): string {
+  const keys = row.keys || []
+  if (!keys.length) return '没有密钥摘要，请刷新列表'
+  const lines: string[] = []
+  for (const k of keys) {
+    const name = (k.name || '').trim() || '未命名密钥'
+    const scope = !Array.isArray(k.models) ? '范围无效' : k.models.length ? '限定 ' + (k.models || []).length + ' 个模型' : '全部模型'
+    const parts = [name, protocolLabel(k.protocol || row.protocol), k.enabled === false ? '停用' : '启用', scope]
+    if ((Number(k.cooldown_ms) || 0) > 0) {
+      parts.push('加载时冷却 ' + Math.ceil(Number(k.cooldown_ms) / 1000) + ' 秒')
+    }
+    lines.push(parts.join(' · '))
+  }
+  return lines.join('；')
+}
+
+function modelListTip(row: ChannelRow): string {
+  const names = row.models || []
+  if (!names.length) return '当前没有可路由模型：白名单为空，或启用密钥的模型范围都没覆盖到'
+  return '可路由模型（启用白名单中有启用密钥覆盖的模型）：' + names.join('、')
+}
+
+function activeProtocols(row: ChannelRow) {
+  const effective = (row.keys || []).filter(k => k.enabled).map(k => k.protocol || row.protocol)
+  return [...new Set(effective.length ? effective : [row.protocol])].map(protocolLabel)
+}
+
 function protocolLabel(value: string) {
   return PROTOCOLS.find((p) => p.value === value)?.label ?? value
 }
@@ -1203,8 +1127,8 @@ onMounted(async () => {
            「操作」列会盖住左边最后一列，表现为表头被截断、内容被压住。
            反过来偏大也不行 —— antd 会把多出来的宽度摊到各列上，
            于是「声明值」和实际渲染宽度对不上，量出来的数就没法用来核对。
-           1023 = 各列宽度之和（名称 210 + 模型 200 + 上游协议 125
-           + 最近调用 174 + 币种 86 + 启用 78 + 操作 150）。
+           937 = 各列宽度之和（名称 210 + 模型 200 + 上游协议 125
+           + 最近调用 174 + 启用 78 + 操作 150）。
            名称 170 -> 210 是因为名称后面加了「代理」胶囊：胶囊约 42px，
            原来那 170 减去图标与两处间距只剩 126px，长一点的渠道名会被挤成省略号。
            「最近调用」占的就是原来「地址」那 174。
@@ -1222,7 +1146,7 @@ onMounted(async () => {
         :pagination="pagination"
         row-key="id"
         size="small"
-        :scroll="{ x: 1023 }"
+        :scroll="{ x: 937 }"
       >
         <template #emptyText>
           <EmptyState size="sm" text="还没有渠道">
@@ -1256,6 +1180,14 @@ onMounted(async () => {
                 class="proxy-tag"
                 :title="'经 ' + proxyName(record.proxy_id) + ' 代理'"
               >代理</span>
+              <!-- 多密钥/密钥冷却的紧凑提示：详情放 tooltip（含每把密钥的范围与
+                   加载时冷却剩余）。单密钥且无冷却时不占宽度 -->
+              <span
+                v-if="keyCountOf(record) > 1 || keyCoolingMs(record) > 0"
+                class="proxy-tag key-hint-tag"
+                :class="{ 'is-cool': keyCoolingMs(record) > 0 }"
+                :title="keyListTip(record)"
+              >{{ keyCoolingMs(record) > 0 ? '密钥冷却 ' + Math.ceil(keyCoolingMs(record) / 1000) + 's' : keyCountOf(record) + ' 密钥' }}</span>
             </div>
           </template>
         </a-table-column>
@@ -1264,27 +1196,15 @@ onMounted(async () => {
             <!-- 白名单是模型存在的唯一依据，「一条都没有」必须显眼：
                  这种渠道看着一切正常，实际任何请求都不会路由到它 -->
             <span v-if="!record.model_count" class="unassigned">未配置模型</span>
-            <!-- 列宽有限，装不下的模型名走省略号，完整清单放 title（悬停可见）：
+            <!-- 列宽有限，装不下的模型名走省略号，完整清单与口径放 title（悬停可见）：
                  模型目录现在只存在于这些白名单里，列表是最常用的查看入口 -->
-            <span v-else class="model-names" :title="(record.models || []).join('、')">
+            <span v-else class="model-names" :title="modelListTip(record)">
               <!-- 模型名先截断，给后面的状态标记让位：这一列只有 200px，
                    名字长起来会把标记整个挤出单元格（单元格是 ellipsis 的，
                    溢出的部分直接看不见）。完整清单在悬停的 title 里 -->
               <span class="model-names-text">{{ (record.models || []).join('、') }}</span>
-              <!-- 漏配价的后果是这笔调用被记成 0 元，而账面上完全看不出异常，
-                   所以这里必须点名，而不是等用户自己去核对 -->
               <span v-if="record.unpriced_count" class="unpriced-hint">
-                {{ record.unpriced_count }} 个未定价
-              </span>
-              <!-- 兜底标记：只写短名、映射放 title，与「名称」列的代理胶囊
-                   同一处理 —— 具体兜到哪个模型是细节，这里先回答
-                   「这条渠道会不会接白名单外的请求」 -->
-              <span
-                v-if="record.fallback_model"
-                class="fallback-hint"
-                :title="'白名单没命中的请求会改用 ' + record.fallback_model + ' 发给上游'"
-              >
-                兜底
+                {{ record.unpriced_count }} 个未匹配
               </span>
             </span>
           </template>
@@ -1296,8 +1216,8 @@ onMounted(async () => {
                  （其它页的行高都是 40）。用省略号截住，完整名字放 title 悬停可见。
                  用行内块自己截，而不是给列加 ellipsis：单元格是居中的，
                  直接在居中文本上截会在左右两边各切一刀，看不出哪里被截了。 -->
-            <span class="proto-name" :title="protocolLabel(record.protocol)">
-              {{ protocolLabel(record.protocol) }}
+            <span class="proto-name" :title="activeProtocols(record).join('、')">
+              {{ activeProtocols(record).length > 1 ? `${activeProtocols(record).length} 种协议` : activeProtocols(record)[0] }}
             </span>
           </template>
         </a-table-column>
@@ -1325,12 +1245,6 @@ onMounted(async () => {
               </template>
               <span class="last-used none">无记录</span>
             </a-tooltip>
-          </template>
-        </a-table-column>
-        <a-table-column title="币种" :width="86">
-          <template #default="{ record }">
-            <!-- 单价的单位就挂在这条渠道上：只看到「0.15」看不出是 ¥ 还是 $ -->
-            {{ symbolOf(record.currency) }}{{ record.currency }}
           </template>
         </a-table-column>
         <a-table-column title="启用" :width="78">
@@ -1412,17 +1326,6 @@ onMounted(async () => {
                 <template v-if="latestPings[record.id].ok">{{ latestPings[record.id].latency }}ms</template>
                 <template v-else>✕ 失败</template>
               </span>
-              <a-tooltip title="模型白名单：这条渠道能跑哪些模型">
-                <a-button
-                  class="table-icon-btn"
-                  type="text"
-                  size="small"
-                  :aria-label="'配置 ' + record.name + ' 的模型白名单'"
-                  @click="openBindings(record)"
-                >
-                  <LinkOutlined />
-                </a-button>
-              </a-tooltip>
               <a-tooltip title="编辑渠道">
                 <a-button
                   class="table-icon-btn"
@@ -1466,16 +1369,12 @@ onMounted(async () => {
       </DataState>
     </section>
 
-    <!-- centered + theme.css 里的 .ant-modal-body 上限：弹窗始终完整居中，
-         上下留白固定，内容长了滚内容区而不是把弹窗顶出屏幕。
-         860 与白名单抽屉同宽：白名单现在有七格（对外名 / 上游名 / 代理 /
-         档位 / 定价 / 启用 / 删除），760 时两个模型名输入框只剩 130px
-         （2026-10-21 实测），claude-sonnet-5 这种名字被截成 claude-sonne…
-         —— 而模型名写错正是最常见的 502 原因，恰恰最不该看不见 -->
     <a-modal
       v-model:open="modalOpen"
       :title="title"
+      class="channel-edit-modal"
       :confirm-loading="saving"
+      :ok-button-props="{ disabled: editLoading || !!editError }"
       :width="modalWidth(860)"
       centered
       ok-text="保存"
@@ -1483,159 +1382,91 @@ onMounted(async () => {
       @ok="save"
       @cancel="dirty.guardCancel"
     >
-      <!-- 表单排布：短字段两列并排、长字段整行，说明文字移到标签旁的 ⓘ 里。
-           纵向一列排下来时每个字段要占掉「标签 + 控件 + 两三行说明」，
-           十段表单就是一千多像素高，找字段得一路滚 -->
-      <a-form ref="formRef" :model="form" :rules="rules" layout="vertical" class="channel-form">
-        <!-- 主流上游厂商一键模版预填充（方案 1） -->
-        <div v-if="!editing" class="upstream-presets-bar">
-          <span class="preset-title">主流上游模版：</span>
-          <div class="preset-chips-list">
-            <button
-              v-for="p in UPSTREAM_PRESETS"
-              :key="p.name"
-              type="button"
-              class="preset-chip"
-              @click="applyUpstreamPreset(p)"
-            >
-              {{ p.label }}
-            </button>
-          </div>
-        </div>
-
-        <!-- 编辑渠道时的只读安全锁与密钥指纹与就地连通性测试（方案 2 & 4） -->
-        <div v-else class="editing-channel-anchor">
-          <div class="channel-anchor-meta">
-            <span class="channel-anchor-id mono">ID #{{ editing.id }}</span>
-            <span class="channel-anchor-name">{{ editing.name }}</span>
-            <span v-if="editing.api_key_hint" class="channel-key-hint mono">
-              🔒 {{ editing.api_key_hint }}
-            </span>
-          </div>
-          <a-button
-            size="small"
-            class="live-probe-btn"
-            :loading="testingId === editing.id"
-            @click="openTest(editing)"
-          >
-            <ThunderboltOutlined /> 就地测试连通性
-          </a-button>
-        </div>
-
-        <a-row :gutter="12">
-          <a-col :span="12">
+      <a-spin v-if="editLoading" tip="正在读取渠道配置…"><div style="height: 120px" /></a-spin>
+      <a-alert v-else-if="editError" type="error" show-icon :message="editError">
+        <template #action><a-button size="small" @click="editing && openEdit(editing)">重新加载</a-button></template>
+      </a-alert>
+      <a-form v-else ref="formRef" :model="form" :rules="rules" layout="vertical" class="channel-form">
+        <section class="channel-basics" aria-label="基础配置">
+          <header class="basics-heading">
+            <h3>基础配置</h3>
+            <template v-if="editing">
+              <span class="channel-anchor-id mono">#{{ editing.id }}</span>
+              <a-button size="small" class="live-probe-btn" title="测试已保存的渠道配置"
+                :loading="testingId === editing.id" :disabled="testingId !== 0 && testingId !== editing.id"
+                @click="openTest(editing)"><ThunderboltOutlined />测试已保存配置</a-button>
+            </template>
+            <a-select v-else class="preset-select" placeholder="从模板填入" aria-label="选择上游模板"
+              :value="null" :dropdown-match-select-width="false"
+              :options="UPSTREAM_PRESETS.map((p, i) => ({ value: i, label: p.label }))"
+              @select="(i: unknown) => applyUpstreamPreset(UPSTREAM_PRESETS[Number(i)])" />
+          </header>
+          <div class="base-fields">
             <a-form-item label="渠道名称" name="name">
-              <a-input v-model:value="form.name" placeholder="例如 ohub-deepseek" />
+              <div class="channel-name-row">
+                <a-popover
+                  v-model:open="iconPanelOpen"
+                  trigger="click"
+                  placement="bottomLeft"
+                  overlay-class-name="channel-icon-popover"
+                >
+                  <button
+                    ref="iconBtn"
+                    type="button"
+                    class="channel-icon-btn"
+                    title="设置渠道图标"
+                    :aria-label="form.icon ? '编辑渠道图标（当前已设置）' : '设置渠道图标'"
+                    aria-haspopup="dialog"
+                    :aria-expanded="iconPanelOpen"
+                  >
+                    <ChannelIcon :name="form.name" :icon="form.icon" :size="24" />
+                  </button>
+                  <template #content>
+                    <div ref="iconPanel" class="channel-icon-panel" role="dialog" aria-label="渠道图标">
+                      <div class="channel-icon-panel-row">
+                        <ChannelIcon :name="form.name" :icon="form.icon" :size="26" />
+                        <div class="channel-icon-panel-input">
+                          <a-input
+                            v-model:value="form.icon"
+                            placeholder="图片地址 / data URI / emoji"
+                            allow-clear
+                            aria-label="渠道图标"
+                            style="width: 100%"
+                          />
+                        </div>
+                      </div>
+                      <div class="channel-icon-panel-actions">
+                        <a-button size="small" :loading="iconFetching" @click="fetchIcon">
+                          <CloudDownloadOutlined /> 从上游获取
+                        </a-button>
+                      </div>
+                    </div>
+                  </template>
+                </a-popover>
+                <div class="channel-name-input">
+                  <a-input v-model:value="form.name" placeholder="例如 ohub-deepseek" />
+                </div>
+              </div>
             </a-form-item>
-          </a-col>
-          <a-col :span="12">
             <a-form-item required>
               <template #label>
-                上游协议
-                <a-tooltip title="客户端用哪种协议请求都行：会先归一成 OpenAI Chat，再按这里选的协议转成上游格式。">
+                默认上游协议
+                <a-tooltip title="密钥选择「跟随渠道」时使用此协议。">
                   <InfoCircleOutlined class="label-hint" />
                 </a-tooltip>
               </template>
               <a-select v-model:value="form.protocol" :options="PROTOCOLS" />
             </a-form-item>
-          </a-col>
-        </a-row>
-
-        <a-form-item name="base_url">
-          <template #label>
-            上游地址
-            <a-tooltip title="填到 /v1 或只填域名都行，转发时会按所选协议补全路径。">
-              <InfoCircleOutlined class="label-hint" />
-            </a-tooltip>
-          </template>
-          <a-input v-model:value="form.base_url" placeholder="https://api.example.com/v1" @blur="onBaseUrlBlur" />
-        </a-form-item>
-
-        <a-row :gutter="12">
-          <a-col :span="10">
-            <a-form-item required>
+            <a-form-item name="base_url">
               <template #label>
-                记账币种
-                <a-tooltip title="这家上游按什么币种给你开账单就选哪个：下面的单价按它录入，日志与看板也按它统计。">
+                上游地址
+                <a-tooltip title="填到 /v1 或只填域名都行，转发时会按所选协议补全路径。">
                   <InfoCircleOutlined class="label-hint" />
                 </a-tooltip>
               </template>
-              <a-select v-model:value="form.currency" :options="CURRENCY_OPTIONS" />
+              <a-input v-model:value="form.base_url" placeholder="https://api.example.com/v1" @blur="onBaseUrlBlur" />
             </a-form-item>
-          </a-col>
-          <a-col :span="14">
-            <!-- 2026-10-11：D5 原计划是「后端加一个 has_api_key 字段」，动手前
-                 先读了一遍接口 —— **不需要加**：列表接口本来就下发
-                 `api_key_hint`（后端 secure.MaskKey 的产物，形如 sk-abc...wxyz），
-                 而且它只在真正保存过密钥时才被写入
-                 （backend/internal/api/admin.go:743-751，密钥留空表示不修改）。
-                 所以「这条渠道有没有配密钥」用 `!!api_key_hint` 就能得到，
-                 加一个字段等于把同一个事实存两遍 —— 而两份事实迟早会不一致。
-
-                 提示语把掩码一起给出来：用户看到「已保存 sk-abc...wxyz」才能确认
-                 自己上次填的是哪一把（他说不定手上换过好几个上游账号）。
-
-                 autocomplete="new-password"：这是一个 type=password 的输入框，
-                 浏览器与密码管理器会把它当成「登录密码」并主动提供自动填充 ——
-                 在这台机器上存过管理台登录凭据的用户，打开这个表单会被填进一段
-                 无关的密码，而他很可能不会逐字符核对就保存了。
-                 new-password 是浏览器唯一可靠地「不自动填充历史值」的取值
-                 （password 字段上的 autocomplete="off" 会被 Chrome 忽略）。
-                 name 也起一个不像登录表单的名字，进一步避免被当成凭据表单。
-
-                 占位符不再写 "sk-..."：那句是从 OpenAI 的文档里抄来的，
-                 而这里要填的是**任意上游**的密钥 —— Anthropic 的 sk-ant-、
-                 Gemini 的 AIza、国内厂商的各种前缀，写 sk- 会让第一次配
-                 Anthropic 的人怀疑自己贴错了地方。 -->
-            <a-form-item :label="apiKeyLabel">
-              <a-input-password
-                v-model:value="form.api_key"
-                name="relay-channel-upstream-key"
-                autocomplete="new-password"
-                :placeholder="editing ? '留空则保留当前已保存的密钥' : '粘贴上游控制台里的密钥'"
-              />
-            </a-form-item>
-          </a-col>
-        </a-row>
-        <!-- 币种不换算这条留在页面上而不是收进 ⓘ：它正是「改币种之后单价要重填」
-             的原因，而用户改币种的那一刻不会去悬停一个图标 -->
-        <div class="form-note">不同币种之间不做任何换算、也不相加；改了币种之后，已填的单价需要自己重填。</div>
-
-        <a-form-item label="启用">
-          <div class="switch-row">
-            <a-switch v-model:checked="form.enabled" />
-            <span class="switch-hint">停用的渠道不参与任何路由</span>
-          </div>
-        </a-form-item>
-
-        <a-form-item>
-          <template #label>
-            渠道图标
-            <a-tooltip title="「从上游获取」会去上游站点找图标（先读页面里的图标声明与 manifest，再退回 /favicon.ico 等惯例路径），抓到就转成内置图标（超过 64KB 自动压缩到图标尺寸）。只要填了上游地址就能用，不必先保存渠道。抓不到就用默认图标（渠道名首字母）。也可以直接填一个 emoji、图片地址或 data URI。">
-              <InfoCircleOutlined class="label-hint" />
-            </a-tooltip>
-          </template>
-          <div class="icon-row">
-            <ChannelIcon :name="form.name" :icon="form.icon" :size="28" />
-            <a-input
-              v-model:value="form.icon"
-              placeholder="图片地址 / data URI，或者直接写一个 emoji"
-              allow-clear
-            />
-            <a-button :loading="iconFetching" @click="fetchIcon">
-              <CloudDownloadOutlined /> 从上游获取
-            </a-button>
-          </div>
-          <div class="field-hint">
-            建议用「从上游获取」抓成内置图标：填外链地址的话，每次打开页面都要现去
-            上游站点拉图，境内访问会很慢，上游一换图或加鉴权还会变成裂图。
-            粘贴的 data URI 超过 64KB 会自动压缩后再保存。
-          </div>
-        </a-form-item>
-
-        <a-row :gutter="12">
-          <a-col :span="14">
-            <a-form-item>
+            <a-form-item class="base-proxy">
               <template #label>
                 出站代理
                 <a-tooltip title="代理不可用时请求直接失败，不会悄悄改成直连。">
@@ -1649,9 +1480,7 @@ onMounted(async () => {
                 </a-select-option>
               </a-select>
             </a-form-item>
-          </a-col>
-          <a-col :span="10">
-            <a-form-item>
+            <a-form-item class="base-limit">
               <template #label>
                 并发上限
                 <a-tooltip title="同时发往这条上游的请求数上限；0 表示不限制。">
@@ -1660,124 +1489,21 @@ onMounted(async () => {
               </template>
               <a-input-number v-model:value="form.max_concurrency" :min="0" style="width: 100%" />
             </a-form-item>
-          </a-col>
-        </a-row>
-
-        <a-form-item>
-          <template #label>
-            默认模型映射
-            <a-tooltip title="打开后，白名单没精确命中的请求一律改用这里指定的模型发给上游。适合 Claude Code 这类会自己挑模型名的客户端：以后它换模型名或版本号，都不必回来改白名单。">
-              <InfoCircleOutlined class="label-hint" />
-            </a-tooltip>
-          </template>
-          <div class="switch-row">
-            <a-switch v-model:checked="form.default_model_enabled" />
-            <span class="switch-hint">
-              白名单没命中的请求改用它接单；精确命中的仍按白名单走
-            </span>
           </div>
-          <div v-if="form.default_model_enabled" class="fallback-model-row">
-            <!-- 铁道道岔分流拓扑微图（方案 5） -->
-            <div class="junction-schematic" aria-hidden="true">
-              <svg viewBox="0 0 280 40" class="junction-svg">
-                <!-- 入站端点 -->
-                <line x1="12" y1="12" x2="268" y2="12" stroke="var(--color-border)" stroke-width="2" />
-                <circle cx="12" cy="12" r="3" fill="var(--color-text-secondary)" />
-                <text x="20" y="9" font-size="9" fill="var(--color-text-secondary)">入站</text>
-                <!-- 直通主线 -->
-                <circle cx="268" cy="12" r="3" fill="var(--color-green)" />
-                <text x="208" y="9" font-size="9" fill="var(--text-green)">白名单直通</text>
-                <!-- 分流支线道岔 -->
-                <path
-                  d="M 65 12 Q 95 12, 115 28 L 268 28"
-                  fill="none"
-                  :stroke="form.default_model ? 'var(--color-primary)' : 'var(--color-border)'"
-                  stroke-width="2"
-                  :stroke-dasharray="form.default_model ? 'none' : '3 3'"
-                />
-                <circle cx="268" cy="28" r="3" :fill="form.default_model ? 'var(--color-primary)' : 'var(--color-border)'" />
-                <text
-                  x="155"
-                  y="36"
-                  font-size="9"
-                  :fill="form.default_model ? 'var(--text-primary-ink)' : 'var(--color-text-secondary)'"
-                >
-                  未命中分流 ➔ {{ form.default_model || '待选择' }}
-                </text>
-              </svg>
-            </div>
-
-            <!-- 用下拉而不是自由输入：兜底靠「白名单里正好有这个名字」匹配，
-                 自由输入能配出匹配不上的名字，那是个配了不生效的假象 -->
-            <a-select
-              v-model:value="form.default_model"
-              placeholder="选一个白名单里的模型"
-              :options="fallbackModelOptions"
-              show-search
-            />
-            <div class="switch-hint">
-              客户端的模型名仍会记进日志，可用它分辨哪些请求是被兜底接下的；
-              费用按所选模型的单价计算。
-            </div>
-          </div>
-        </a-form-item>
-
-        <!-- 白名单非空由 save() 拦（它要给的是「没有白名单的渠道不参与路由」
-             这条业务后果，挂在字段上的红字说不清）。这一项**只留 required 星号、
-             不绑 name**：a-form-item 一旦绑 name，antd 就会去 form.models 上
-             找校验路径，而那是一个数组，规则写在这里只会得到一个含义不明的报错；
-             无 name 时 antd 直接跳过校验（FormItem.js:220），星号仍然照出。
-             星号必须留 —— 它原来就有，是我改这一版时删掉的（回归）。 -->
-        <a-form-item required>
-          <template #label>
-            模型白名单与映射
-            <a-tooltip title="「模型映射」把客户端请求的模型名换成上游真正认识的模型名，留空表示同名；需要单独出口的模型可以在「代理」列覆盖渠道设置。">
-              <InfoCircleOutlined class="label-hint" />
-            </a-tooltip>
-          </template>
-          <ModelWhitelistEditor v-model:items="form.models" :proxies="proxies" :currency="form.currency" />
-        </a-form-item>
-
-        <!-- 转发顺序的说明留在表单末尾：新模型下它由密钥决定，
-             这里只告诉用户「白名单是渠道侧的唯一开关」 -->
-        <div class="form-note">
-          渠道能跑哪些模型由上面的白名单决定；某把密钥调用时按它自己配置的「模型 → 渠道优先级」在此处候选中依次尝试。
-        </div>
+        </section>
+        <ChannelKeysEditor v-model="form.keys" :channel-protocol="form.protocol" :show-errors="showKeyErrors"
+          :model-options="form.models.map(m => m.public_name).filter(Boolean)" />
+        <section class="channel-models" aria-label="模型列表">
+          <ModelWhitelistEditor
+            v-model:items="form.models"
+            :channel-id="editing?.id"
+            :keys="form.keys"
+            :discover-config="{ base_url: form.base_url, protocol: form.protocol, proxy_id: form.proxy_id || 0 }"
+            :saved-config-unchanged="savedConfigUnchanged"
+          />
+        </section>
       </a-form>
     </a-modal>
-
-    <!-- 抽屉宽度 860：白名单现在有七格（对外名 / 上游名 / 代理 / 档位 /
-         定价 / 启用 / 删除），760 时两个模型名输入框只剩 130px，模型名和
-         占位符都被截成「claude-sonne…」（2026-10-21 实测）。加宽只加在
-         需要它的这两处（渠道弹窗与白名单抽屉），不铺到全站 ——
-         其余弹窗没有这张表，跟着加宽只是浪费屏幕。
-         用 min(...) 而不是写死：窄窗口下不至于把抽屉顶出屏幕 -->
-    <a-drawer
-      v-model:open="bindOpen"
-      :title="'模型白名单 · ' + (bindChannel?.name ?? '')"
-      :width="modalWidth(860)"
-      :mask-closable="false"
-      @close="bindDirty.guardCancel"
-    >
-      <!-- 这里原来套了一层 a-card + 「这条渠道能跑哪些模型」的标题：
-          抽屉标题已经说了这是哪条渠道的白名单，卡片只是多一层边框和一句重复的话 -->
-      <div class="bind-intro">
-        只有写在这里的模型才会被路由到这条渠道。<b>对外名</b>是客户端请求时用的名字，
-        <b>上游名</b>是转发时替换成的名字（留空即同名）。写错对外名是最常见的 502 原因。
-      </div>
-      <ModelWhitelistEditor v-model:items="bindItems" :proxies="proxies" :currency="bindChannel?.currency" />
-
-      <!-- 保存放到抽屉底部：原来是一个通栏大按钮杵在内容中间，
-           既像块砖又把「添加一行」和它挤在一起 -->
-      <template #footer>
-        <div class="bind-footer">
-          <span class="bind-hint">改动要点「保存白名单」才会写回渠道</span>
-          <!-- 取消按钮也必须过防误关：它是程序化关闭，不会触发抽屉的 close 事件 -->
-          <a-button @click="bindDirty.guardCancel">取消</a-button>
-          <a-button type="primary" :loading="bindSaving" @click="saveBindings">保存白名单</a-button>
-        </div>
-      </template>
-    </a-drawer>
 
     <!-- 测试连通性：先选模型。下拉只列启用中的白名单条目 —— 停用的条目
          测了也不作数；提示词可选，留空用后端默认的 "hi"。没有启用模型时
@@ -1802,12 +1528,24 @@ onMounted(async () => {
       @ok="runTest"
     >
       <a-form layout="vertical" style="margin-top: 12px">
+        <a-form-item label="测试凭据">
+          <a-select
+            :value="testModal.keyId"
+            :options="testKeyChoices"
+            :loading="testModal.loadingModels"
+            :disabled="testModal.loadingModels || testingId !== 0"
+            placeholder="自动（按优先级选启用密钥）"
+            aria-label="测试使用的上游密钥"
+            @update:value="(v: any) => applyTestKey(Number(v) || 0)"
+          />
+        </a-form-item>
         <a-form-item label="测试模型" required>
           <a-select
             v-model:value="testModal.model"
             :options="testModal.options.map((o) => ({ value: o, label: o }))"
             :loading="testModal.loadingModels"
-            placeholder="选择该渠道白名单里启用中的模型"
+            :disabled="testModal.loadingModels || testingId !== 0"
+            placeholder="选择该凭据范围内启用中的模型"
             show-search
           />
         </a-form-item>
@@ -1821,7 +1559,7 @@ onMounted(async () => {
         </a-form-item>
       </a-form>
       <div v-if="!testModal.loadingModels && !testModal.options.length" class="muted">
-        这条渠道还没有启用中的模型，先在「模型白名单」里加一个再测。
+        当前测试凭据范围内没有启用中的模型，请先调整模型白名单或密钥范围。
       </div>
     </a-modal>
     <!-- 批量管理战术悬浮舱（方案 7） -->
@@ -1869,100 +1607,30 @@ onMounted(async () => {
 .toolbar-left { display: flex; gap: var(--gap); }
 .toolbar-spacer { flex: 1; }
 .toolbar-hint { color: var(--color-text-secondary); font-size: var(--font-size-md); }
-.field-hint { margin-top: 4px; font-size: var(--font-size-sm); color: var(--color-text-secondary); }
-/* ---- 渠道表单（弹窗里那一段）----
-   antd 纵向表单每个字段下方留 24px，字段一多整页就散。
-   收到 12px 后再把标签与控件贴紧一点，一屏能多放两三段。 */
-.channel-form :deep(.ant-form-item) { margin-bottom: 12px; }
-.channel-form :deep(.ant-form-item-label) { padding-bottom: 2px; }
-.channel-form :deep(.ant-form-item-label > label) { height: 22px; }
-
-/* ---- 主流上游模版预填充与编辑锚点 ---- */
-.upstream-presets-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 8px 12px;
-  border-radius: var(--radius-control);
-  background: color-mix(in oklab, var(--color-bg) 75%, var(--color-fg));
-  border: 1px dashed var(--color-border);
-  margin-bottom: 14px;
-}
-
-.preset-title {
-  font-size: var(--font-size-xs);
-  color: var(--color-text-secondary);
-  font-weight: 600;
-  flex: none;
-}
-
-.preset-chips-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.preset-chip {
-  padding: 2px 8px;
-  border-radius: var(--radius-control);
-  font-size: var(--font-size-xs);
-  border: 1px solid var(--color-border);
-  background: color-mix(in oklab, var(--color-bg) 60%, var(--color-fg));
-  color: var(--color-text-secondary);
-  cursor: var(--cursor-hand);
-  transition: all 0.15s ease;
-}
-
-.preset-chip:hover {
-  border-color: var(--color-primary);
-  color: var(--text-primary-ink);
-  background: var(--color-icon-hover-bg);
-}
-
-.editing-channel-anchor {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 8px 12px;
-  border-radius: var(--radius-control);
-  background: color-mix(in oklab, var(--color-bg) 70%, var(--color-fg));
-  border: 1px solid var(--color-border);
-  margin-bottom: 14px;
-}
-
-.channel-anchor-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.channel-anchor-id {
-  font-size: var(--font-size-xs);
-  color: var(--color-text-secondary);
-  background: color-mix(in oklab, var(--color-text-secondary) 15%, transparent);
-  padding: 1px 6px;
-  border-radius: var(--radius-control);
-}
-
-.channel-anchor-name {
-  font-size: var(--font-size-sm);
-  font-weight: 600;
-  color: var(--color-text);
-}
-
-.channel-key-hint {
-  font-size: var(--font-size-xs);
-  color: var(--text-primary-ink);
-}
-
-.live-probe-btn {
-  border-color: color-mix(in oklab, var(--color-primary) 45%, var(--color-border)) !important;
-  color: var(--text-primary-ink) !important;
-  background: color-mix(in oklab, var(--color-primary) 10%, transparent) !important;
-  flex: none;
+/* 表单内容独立滚动，标题、保存按钮始终可见。 */
+:global(.channel-edit-modal .ant-modal-content) { padding: 0; }
+:global(.channel-edit-modal .ant-modal-header) { padding: 16px 20px; margin: 0; background: transparent; }
+:global(.channel-edit-modal .ant-modal-body) { padding: 0 20px 16px; max-height: calc(100dvh - 152px); }
+:global(.channel-edit-modal .ant-modal-footer) { margin: 0; padding: 12px 20px; border-top: 1px solid var(--color-border); }
+.channel-form { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+.channel-form :deep(.ant-form-item) { min-width: 0; margin-bottom: 0; }
+.channel-form :deep(.ant-form-item-label) { padding-bottom: 4px; }
+.channel-form :deep(.ant-form-item-label > label) { height: 20px; font-size: var(--font-size-md); }
+.channel-basics { padding-bottom: 16px; border-bottom: 1px solid var(--color-border); }
+.basics-heading { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; min-height: 32px; flex-wrap: wrap; }
+.basics-heading h3 { margin: 0; font-size: var(--font-size-panel); font-weight: 600; color: var(--color-text); }
+.channel-anchor-id { font-size: var(--font-size-sm); color: var(--color-text-secondary); }
+.live-probe-btn, .preset-select { margin-left: auto; }
+.preset-select { width: 152px; }
+.base-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.base-fields > .base-proxy { grid-column: 2; grid-row: 2; margin-right: 132px; }
+.base-fields > .base-limit { grid-column: 2; grid-row: 2; justify-self: end; width: 120px; }
+@media (max-width: 768px) {
+  .base-fields { grid-template-columns: minmax(0, 1fr) 104px; }
+  .base-fields > * { grid-column: 1 / -1; }
+  .base-fields > .base-proxy { grid-column: 1; grid-row: auto; margin-right: 0; }
+  .base-fields > .base-limit { grid-column: 2; grid-row: auto; width: 100%; }
+  :global(.channel-edit-modal .ant-modal-body) { padding-inline: 12px; }
 }
 /* 标签旁的 ⓘ：说明文字收进 tooltip 后，标签本身要给出「这里有说明」的线索。
    用小一号的次要色，别让它跟标签抢注意力 */
@@ -1972,59 +1640,42 @@ onMounted(async () => {
   color: var(--color-text-secondary);
   cursor: help;
 }
-/* 整行说明（不挂在某个输入框下面，所以左边距按表单项对齐） */
-.form-note {
-  margin: -4px 0 12px;
-  font-size: var(--font-size-sm);
-  line-height: 1.6;
-  color: var(--color-text-secondary);
-}
-/* 开关与它的说明同一行：开关只有 16px 高，下面再单起一行说明太浪费 */
-.switch-row { display: flex; align-items: center; gap: 8px; height: 32px; }
-.switch-hint { font-size: var(--font-size-sm); color: var(--color-text-secondary); }
-/* 默认模型映射的模型选择行：下拉占一行，说明文字换到下一行。
-   说明里那句「费用按所选模型的单价计算」点出了这个设置的第二层影响，
-   挤在开关同一行会被省略号截掉（与白名单抽屉里的说明同一个处理） */
-.fallback-model-row { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
-.fallback-model-row .switch-hint { line-height: 1.6; }
-
-/* 铁道道岔分流拓扑微图（方案 5） */
-.junction-schematic {
-  padding: 4px 6px;
-  background: color-mix(in oklab, var(--color-bg) 60%, var(--color-fg));
-  border: 1px dashed var(--color-border);
-  border-radius: var(--radius-control);
-  margin-bottom: 4px;
-}
-
-.junction-svg {
-  display: block;
-  width: 100%;
-  max-width: 320px;
-  height: 40px;
-}
-/* 白名单抽屉的说明块：用左侧一道主色竖线代替整块告警底色。
-   这句话是「怎么填」的说明，不是需要警惕的异常状态；用 a-alert 会得到
-   一整块主题色底 + 图标，在抽屉里比它要说明的表格还抢眼 */
-.bind-intro {
-  margin-bottom: 12px;
-  padding: 8px 10px;
-  border-left: 3px solid color-mix(in oklab, var(--color-primary) 60%, transparent);
-  border-radius: 0 var(--radius-control) var(--radius-control) 0;
-  background: color-mix(in oklab, var(--color-primary) 7%, transparent);
-  font-size: var(--font-size-sm);
-  line-height: 1.8;
-}
-/* 加粗的说明文字是正文，用 ink 版（主色在白底上只有 3.32:1） */
-.bind-intro b { color: var(--text-primary-ink); font-weight: 600; }
-/* 抽屉底部：提示靠左、按钮靠右 */
-.bind-footer { display: flex; align-items: center; gap: 8px; }
-.bind-hint { margin-right: auto; font-size: var(--font-size-sm); color: var(--color-text-secondary); }
-.unassigned { color: var(--color-text-secondary); }
 /* 名称那一格：图标 + 名字 + 可选的「代理」胶囊。
    margin-bottom 跟着「经 xxx 代理」那行一起去掉：现在只有一行了 */
 .chan-title { display: flex; align-items: center; gap: 6px; }
-.icon-row { display: flex; align-items: center; gap: 8px; }
+/* 渠道名称输入框 + 左侧紧凑图标选择器 */
+.channel-name-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.channel-name-input { flex: 1; min-width: 0; }
+.channel-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  flex: none;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-fg);
+  cursor: var(--cursor-hand);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.channel-icon-btn:hover,
+.channel-icon-btn[aria-expanded='true'] {
+  border-color: var(--color-primary);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+}
+/* 图标编辑面板（popover 内容本体） */
+.channel-icon-panel {
+  width: 320px;
+  max-width: 90vw;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.channel-icon-panel-row { display: flex; align-items: center; gap: 8px; }
+.channel-icon-panel-input { flex: 1; min-width: 0; }
+.channel-icon-panel-actions { display: flex; justify-content: flex-end; }
 .chan-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 「代理」胶囊：中性配色的小胶囊，与密钥页的 BaseURL 胶囊同一套尺寸。
    flex: 0 0 auto 让它不被压缩：被压的应该是渠道名。 */
@@ -2039,6 +1690,14 @@ onMounted(async () => {
   font-weight: 500;
   line-height: 20px;
   white-space: nowrap;
+}
+/* 密钥数量/冷却胶囊：与代理胶囊同尺寸；冷却用 amber 提示加载时的状态
+   （列表快照是加载时值，不是实时倒计时） */
+.key-hint-tag { font-family: var(--font-family-mono); }
+.key-hint-tag.is-cool {
+  border-color: color-mix(in oklab, var(--color-orange) 35%, transparent);
+  background: color-mix(in oklab, var(--color-orange) 15%, transparent);
+  color: var(--text-amber);
 }
 /* 「模型」列：模型名与状态标记共处一格。用 flex 让名字先被压缩，
    标记（未定价 / 兜底）保持完整 —— 否则名字一长就把标记挤出 200px 的
@@ -2235,6 +1894,19 @@ onMounted(async () => {
   background: color-mix(in oklab, var(--color-red) 15%, transparent);
   color: var(--text-red);
   border: 1px solid color-mix(in oklab, var(--color-red) 30%, transparent);
+}
+</style>
+
+<!-- 图标弹层 teleport 到 body，scoped 样式碰不到外层 popover 容器 -->
+<style>
+.channel-icon-popover {
+  z-index: 2000;
+}
+.channel-icon-popover .ant-popover-inner {
+  padding: 8px !important;
+  border-radius: var(--radius-panel) !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22) !important;
+  background: var(--color-fg) !important;
 }
 </style>
 

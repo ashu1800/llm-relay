@@ -47,7 +47,7 @@ func TestUpdateKeyModelChannelsRoundTrip(t *testing.T) {
 			_ = sqlDB.Close()
 		}
 	})
-	if err := db.AutoMigrate(&model.Channel{}, &model.ChannelModel{}, &model.APIKey{}); err != nil {
+	if err := db.AutoMigrate(&model.ChannelKey{}, &model.Channel{}, &model.ChannelModel{}, &model.APIKey{}); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
 
@@ -64,6 +64,7 @@ func TestUpdateKeyModelChannelsRoundTrip(t *testing.T) {
 		db.Delete(&chB)
 	})
 	for _, ch := range []model.Channel{chA, chB} {
+		fixtureUpstreamKey(t, db, ch.ID)
 		row := model.ChannelModel{ChannelID: ch.ID, PublicName: "rt-model", UpstreamName: "rt-model", Enabled: true}
 		if err := db.Create(&row).Error; err != nil {
 			t.Fatal(err)

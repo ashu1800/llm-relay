@@ -48,9 +48,7 @@ type Deps struct {
 	// 「我现在跑的是哪一版」不该依赖更新功能是否启用。
 	// 能否一键更新没有独立探测：/update/check 的 can_apply 就是答案。
 	Update *update.Service
-	// Catalog 是参考价库（LiteLLM 价格表的建议价源，定价页搜索与填充用）。
-	// 为 nil 时目录相关接口回 500 —— 装配层漏了它属于程序缺陷，
-	// 不是运行时可降级的状态（内嵌快照永远可用）。
+	// Catalog 是随版本发布的内置价格快照，只读，不从数据库读取覆盖。
 	Catalog *pricing.CatalogStore
 	// Cache 是响应缓存（2026-11 P3）。全局开关关闭时为 nil —— 与 Catalog
 	// 不同，这是**合法的运行形态**（缓存默认关），所有读它的路径都必须
@@ -184,8 +182,6 @@ func (s *Server) registerAdminRoutes(r *gin.Engine) {
 		registerSystemRoutes(admin, s)
 		registerCacheRoutes(admin, s)
 		registerChannelRoutes(admin, s)
-		// 模型级定价（2026-10-27 从渠道白名单里拆出来）
-		registerModelPriceRoutes(admin, s)
 		registerKeyRoutes(admin, s)
 		registerLogRoutes(admin, s)
 		registerClientAliasRoutes(admin, s)

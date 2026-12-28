@@ -42,7 +42,13 @@ type inboundProfile struct {
 	ExtractModel func(raw []byte, contentType string) (string, error)
 }
 
-// directChannelProtocols 是直通端点允许的渠道出站协议。
+// 聊天请求不能借用同一模型下的专用向量凭据。
+var chatChannelProtocols = []string{
+	model.ProtocolOpenAIChat, model.ProtocolOpenAIResponses, model.ProtocolAnthropic,
+	model.ProtocolGemini, model.ProtocolCustom,
+}
+
+// directChannelProtocols 是直通及向量端点允许的 OpenAI 兼容协议。
 //
 // 图像/音频请求不做协议转换，Anthropic / Gemini 协议渠道根本无法受理 ——
 // 在路由层就排除（relay.CandidateQuery.RequireProtocols），而不是等转发失败。

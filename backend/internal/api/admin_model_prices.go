@@ -267,16 +267,4 @@ func buildModelPrice(p modelPricePayload) (model.ModelPrice, string) {
 	return row, ""
 }
 
-// registerModelPriceRoutes 挂载模型定价的管理路由。
-func registerModelPriceRoutes(admin *gin.RouterGroup, s *Server) {
-	g := admin.Group("/model-prices")
-	g.GET("", s.listModelPrices)
-	// 模型名可能含斜杠以外的任意字符（claude-3-5-sonnet、gpt-5.1 等），
-	// 用 :name 单段即可；带斜杠的模型名在真实数据里不存在，
-	// 真出现了走 catch-all 反而会与别的路由抢匹配。
-	g.PUT("/:name", s.upsertModelPrice)
-	g.DELETE("/:name", s.deleteModelPrice)
-	// 参考价库（建议价源）：/model-prices/catalog/status|search|refresh。
-	// 静态分支与 :name 参数分支共存是 gin 支持的（静态优先匹配）。
-	registerCatalogRoutes(g, s)
-}
+// registerModelPriceRoutes 已移除：价格目录随版本内置，不提供管理台页面或 API。

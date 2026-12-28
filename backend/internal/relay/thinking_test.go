@@ -68,41 +68,25 @@ func TestExtractThinkingLevel(t *testing.T) {
 	}
 }
 
-// SupportedEfforts：行上显式声明优先，空声明回落到按协议推导。
-//
-// 两层缺一不可 —— 没有显式声明时，/v1/models 不能对所有模型一律回「八档全在」
-// （OpenAI 兼容上游的 off/auto/minimal 发过去就是 400），也不能一律回空
-// （客户端会以为这些模型不能用思考）。
+// SupportedEfforts 返回协议可以表达的档位；模型是否支持由目录能力在 API 层判断。
 func TestSupportedEfforts(t *testing.T) {
 	cases := []struct {
-		name     string
-		declared []string
-		protocol string
-		want     []string
+		name, protocol string
+		want           []string
 	}{
-		{"没声明 + anthropic 渠道 → 全部八档", nil, "anthropic-messages",
-			[]string{"off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"}},
-		{"没声明 + openai 渠道 → 五档", nil, "openai-chat",
-			[]string{"low", "medium", "high", "xhigh", "max"}},
-		{"没声明 + embeddings → 空", nil, "openai-embeddings", nil},
-		// 声明原样生效，即使它比协议「能表达的」更宽：用户选的是上游的真实能力，
-		// 中转后的协议不等于它直连时的表现（例如 openai-chat 渠道背后的网关
-		// 其实认 off）。声明是承诺，不是提示。
-		{"显式声明优先于协议推导", []string{"off", "max"}, "openai-chat", []string{"off", "max"}},
-		{"声明里的重复与大小写会被归一", []string{"Max", "low", "max"}, "anthropic-messages", []string{"low", "max"}},
-		// 全是无效条目 = 等于没配：不能因为「填了几个空格」就声明成空能力
-		{"声明全无效 → 回落协议推导", []string{"", "  "}, "anthropic-messages",
-			[]string{"off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"}},
+		{"anthropic → 八档", "anthropic-messages", []string{"off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"}},
+		{"openai → 五档", "openai-chat", []string{"low", "medium", "high", "xhigh", "max"}},
+		{"embeddings → 空", "openai-embeddings", nil},
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got := SupportedEfforts(c.declared, c.protocol)
-			if len(got) != len(c.want) {
-				t.Fatalf("得到 %v，期望 %v", got, c.want)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SupportedEfforts(tc.protocol)
+			if len(got) != len(tc.want) {
+				t.Fatalf("得到 %v，期望 %v", got, tc.want)
 			}
 			for i := range got {
-				if got[i] != c.want[i] {
-					t.Fatalf("得到 %v，期望 %v", got, c.want)
+				if got[i] != tc.want[i] {
+					t.Fatalf("得到 %v，期望 %v", got, tc.want)
 				}
 			}
 		})

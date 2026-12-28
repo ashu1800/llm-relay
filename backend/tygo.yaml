@@ -14,6 +14,7 @@ type_mappings:
 packages:
   - path: "llm-relay/internal/model"
     output_path: "../frontend/src/api/generated/model.ts"
+    exclude_files: ["channel_keys.go"] # 内部 SQL 匹配条件，不是前端契约
     indent: "  "
     type_mappings:
       decimal.Decimal: "string"

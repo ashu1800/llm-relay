@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"llm-relay/internal/config"
+	"llm-relay/internal/pricing"
 )
 
 // registerSettingsRoutes 挂载系统设置接口。
@@ -26,13 +27,10 @@ func (s *Server) getSettings(c *gin.Context) {
 	var counts struct {
 		Logs     int64 `json:"logs"`
 		Payloads int64 `json:"payloads"`
-		// Priced 是「已定价的模型数」，取自 model_prices 的行数。
+		// Priced 是「已定价的模型数」，口径为内置美元价格目录中带有效价格的条目数。
 		//
-		// 曾经统计的是 channel_models 上四档单价非 0 的白名单行数。2026-10-27
-		// 单价迁到模型级时，store.migratePricesToModelLevel 把那四列 DROP 掉了，
-		// 这条 SQL 没跟着改 —— 升级后的库上整个接口直接 500（实测：
-		// `column "input_per1_m" does not exist`），系统设置页整页打不开。
-		// 现在与「模型定价」页同一个口径：有 model_prices 行就是定了价。
+		// 计价只基于编译期内嵌目录，不查任何数据库价格表；由
+		// pricing.BuiltinCatalog().PriceCount() 给出，避免在这里复写一遍计数规则。
 		Priced   int64 `json:"priced"`
 		Channels int64 `json:"channels"`
 		Models   int64 `json:"models"`
@@ -41,13 +39,13 @@ func (s *Server) getSettings(c *gin.Context) {
 	if err := db.Raw(`SELECT
 		(SELECT COUNT(*) FROM request_logs)::bigint AS logs,
 		(SELECT COUNT(*) FROM request_payloads)::bigint AS payloads,
-		(SELECT COUNT(*) FROM model_prices)::bigint AS priced,
 		(SELECT COUNT(*) FROM channels)::bigint AS channels,
 		(SELECT COUNT(DISTINCT public_name) FROM channel_models WHERE enabled = true)::bigint AS models,
 		(SELECT COUNT(*) FROM api_keys)::bigint AS keys`).Scan(&counts).Error; err != nil {
 		writeInternalError(c, err)
 		return
 	}
+	counts.Priced = int64(pricing.BuiltinCatalog().PriceCount())
 
 	var span struct {
 		Earliest *time.Time `json:"earliest"`

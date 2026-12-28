@@ -283,18 +283,6 @@ func (s *Server) deleteProxy(c *gin.Context) {
 			"还有 "+itoa(int(used))+" 个渠道在用这个代理，请先改成别的代理或直连", "invalid_request_error")
 		return
 	}
-	// 模型级代理也算引用：只查渠道会漏掉「渠道直连、某个模型单独走代理」的配置，
-	// 删掉代理后那个模型要到转发时才失败
-	var usedByModel int64
-	if err := db.Model(&model.ChannelModel{}).Where("proxy_id = ?", id).Count(&usedByModel).Error; err != nil {
-		writeInternalError(c, err)
-		return
-	}
-	if usedByModel > 0 {
-		writeUpstreamError(c, http.StatusConflict,
-			"还有 "+itoa(int(usedByModel))+" 个模型映射在用这个代理，请先改成别的代理或跟随渠道", "invalid_request_error")
-		return
-	}
 	s.invalidateProxyCaches(id)
 	if deleteByID(c, db, &model.Proxy{}, id, "代理不存在") {
 		// 上面的 invalidateProxyCaches 是在删除**之前**触发的：更新模块那时

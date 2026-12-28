@@ -135,12 +135,28 @@ const form = reactive({
 // 「可选哪些模型」与「该模型能选哪些渠道」，不需要再加接口。
 const channels = ref<Channel[]>([])
 const channelsLoading = ref(false)
+const channelsReady = ref(false)
+
+function routeIssue(id: number, model: string) {
+  if (!channelsReady.value || channelsLoading.value) return ''
+  const ch = channels.value.find((c) => c.id === id)
+  if (!ch) return '渠道已删除'
+  if (!ch.enabled) return '渠道已停用'
+  return ch.models?.includes(model) ? '' : '模型未启用或没有可用的上游密钥'
+}
+
+function refresh() {
+  return Promise.all([load(), loadChannels()])
+}
 
 async function loadChannels() {
+  if (channelsLoading.value) return
+  channelsReady.value = false
   channelsLoading.value = true
   try {
     const res = await api.get<{ items: Channel[] }>('/channels')
     channels.value = res.items || []
+    channelsReady.value = true
   } catch (e: any) {
     message.error('渠道候选加载失败：' + e.message)
   } finally {
@@ -393,6 +409,7 @@ const dirty = useDirtyClose({
 })
 
 function openCreate() {
+  void loadChannels()
   editing.value = null
   blankForm()
   createdKey.value = ''
@@ -402,6 +419,7 @@ function openCreate() {
 }
 
 function openEdit(row: APIKey) {
+  void loadChannels()
   editing.value = row
   form.name = row.name
   form.rate_limit_rpm = row.rate_limit_rpm
@@ -576,6 +594,17 @@ async function save() {
     message.warning('模型「' + emptyModel.model + '」还没有配置任何候选渠道')
     return
   }
+  if (channelsLoading.value || !channelsReady.value) {
+    message.warning('请等待渠道加载完成，加载失败时请刷新重试')
+    return
+  }
+  for (const entry of form.model_entries) {
+    const invalid = entry.channels.find((id) => routeIssue(id, entry.model))
+    if (invalid) {
+      message.warning(`模型「${entry.model}」的候选「${channelLabelOf(invalid)}」不可用：${routeIssue(invalid, entry.model)}，请移除或更换`)
+      return
+    }
+  }
   saving.value = true
   try {
     // 模型与路由始终整份发送：后端把两者当成一对数据校验（键要一致），
@@ -721,7 +750,7 @@ onMounted(() => {
   // 两个请求互不依赖（写 rows 与写 channels 各自独立、各有各的错误处理），
   // 串行 await 会让密钥页首屏白白多等一个 RTT。ChannelsView 的 load()
   // 对三个端点就是这么并发的，这里跟上同一口径。
-  void Promise.all([load(), loadChannels()])
+  void refresh()
   document.addEventListener('visibilitychange', onVisibilityDrop)
 })
 
@@ -742,7 +771,7 @@ onUnmounted(() => {
       <div class="manage-toolbar">
         <div class="toolbar-left">
           <a-button type="primary" @click="openCreate"><PlusOutlined /> 新建密钥</a-button>
-          <a-button :loading="loading" @click="load"><ReloadOutlined /> 刷新</a-button>
+          <a-button :loading="loading || channelsLoading" @click="refresh"><ReloadOutlined /> 刷新</a-button>
         </div>
         <!-- 客户端该填的地址放在这里：建完密钥紧接着就是把它填进客户端，
              而这一页原来只在列密钥，地址得去别处找。
@@ -884,12 +913,12 @@ onUnmounted(() => {
                           <span v-if="i > 0" class="pipe-arrow">›</span>
                           <span
                             class="route-channel-node"
-                            :class="{ 'is-missing': !channels.some((c) => c.id === cid), 'is-primary-route': i === 0 }"
+                            :class="{ 'is-missing': !!routeIssue(cid, entry.model), 'is-primary-route': i === 0 && !routeIssue(cid, entry.model) }"
                             :title="(i === 0 ? '⚡ 首选主路：' : '优先级 #' + (i + 1) + '：') + channelLabelOf(cid)"
                           >
                             <span class="node-grip" aria-hidden="true">⋮</span>
                             <span class="node-idx">{{ i === 0 ? '1' : i + 1 }}</span>
-                            {{ channelLabelOf(cid) }}
+                            {{ channelLabelOf(cid) }}<small v-if="routeIssue(cid, entry.model)" class="route-missing"> · {{ routeIssue(cid, entry.model) }}</small>
                           </span>
                         </template>
                       </div>
@@ -1083,7 +1112,7 @@ onUnmounted(() => {
                   role="listitem"
                 >
                   <span class="route-idx" aria-hidden="true">{{ idx === 0 ? '⚡ 1' : idx + 1 }}</span>
-                  <span class="route-name">{{ channelLabelOf(cid) }}</span>
+                  <span class="route-name">{{ channelLabelOf(cid) }}<small v-if="routeIssue(cid, entry.model)" class="route-missing"> · {{ routeIssue(cid, entry.model) }}</small></span>
                   <a-space :size="0">
                     <!-- 一键置顶为首选主路（方案 7） -->
                     <a-button
@@ -1228,7 +1257,7 @@ onUnmounted(() => {
       <div v-if="routeModalKey" class="route-modal-detail">
         <div class="route-modal-desc">
           共配置 <strong>{{ routeSummary(routeModalKey).length }}</strong> 个模型，
-          涉及 <strong>{{ totalChannelCount(routeModalKey) }}</strong> 条可用渠道候选。调用时将严格按每个模型的渠道顺序进行故障转移。
+          涉及 <strong>{{ totalChannelCount(routeModalKey) }}</strong> 条渠道候选。调用时将严格按每个模型的渠道顺序进行故障转移。
         </div>
         <div class="route-modal-list">
           <div v-for="entry in routeSummary(routeModalKey)" :key="entry.model" class="route-line">
@@ -1240,12 +1269,12 @@ onUnmounted(() => {
                 <span v-if="i > 0" class="pipe-arrow">›</span>
                 <span
                   class="route-channel-node"
-                  :class="{ 'is-missing': !channels.some((c) => c.id === cid), 'is-primary-route': i === 0 }"
+                  :class="{ 'is-missing': !!routeIssue(cid, entry.model), 'is-primary-route': i === 0 && !routeIssue(cid, entry.model) }"
                   :title="(i === 0 ? '⚡ 首选主路：' : '优先级 #' + (i + 1) + '：') + channelLabelOf(cid)"
                 >
                   <span class="node-grip" aria-hidden="true">⋮</span>
                   <span class="node-idx">{{ i === 0 ? '1' : i + 1 }}</span>
-                  {{ channelLabelOf(cid) }}
+                  {{ channelLabelOf(cid) }}<small v-if="routeIssue(cid, entry.model)" class="route-missing"> · {{ routeIssue(cid, entry.model) }}</small>
                 </span>
               </template>
             </div>

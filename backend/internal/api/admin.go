@@ -13,8 +13,8 @@ import (
 	"gorm.io/gorm"
 
 	"llm-relay/internal/model"
+	"llm-relay/internal/pricing"
 	"llm-relay/internal/relay"
-	"llm-relay/internal/relay/convert"
 	"llm-relay/internal/secure"
 )
 
@@ -98,11 +98,16 @@ func registerChannelRoutes(g *gin.RouterGroup, s *Server) {
 	r.POST("", s.createChannel)
 	r.PUT("/:id", s.updateChannel)
 	r.DELETE("/:id", s.deleteChannel)
+	r.POST("/models/discover", s.discoverUnsavedChannelModels)
+	r.GET("/:id/models/discover", s.discoverChannelModels)
 	r.GET("/:id/models", s.listChannelModels)
-	// 整表替换是界面用主路径：白名单在表单里就是一张表，一次提交一整张
+	r.DELETE("/:id/models/:bindingId", s.unbindChannelModel)
 	r.PUT("/:id/models", s.replaceChannelModelsAPI)
 	r.POST("/:id/models", s.bindChannelModel)
-	r.DELETE("/:id/models/:bindingId", s.unbindChannelModel)
+	r.GET("/:id/keys", s.listChannelKeys)
+	r.POST("/:id/keys", s.mutateChannelKey)
+	r.PUT("/:id/keys/:key_id", s.mutateChannelKey)
+	r.DELETE("/:id/keys/:key_id", s.mutateChannelKey)
 	// 往渠道发一句 "hi" 看通不通。与真实转发走同一套代码，
 	// 所以它验证的是「中继实际会发出去的那个请求」，不是另拼一个
 	r.POST("/:id/test", s.testChannel)
@@ -115,26 +120,17 @@ func registerChannelRoutes(g *gin.RouterGroup, s *Server) {
 	r.POST("/:id/duplicate", s.duplicateChannel)
 }
 
-// whitelistItem 是渠道模型白名单的一行：客户端请求 PublicName，
 // 转发时替换成 UpstreamName（留空则同名）。
 type whitelistItem struct {
 	PublicName   string `json:"public_name"`
 	UpstreamName string `json:"upstream_name"`
 	Enabled      *bool  `json:"enabled"`
-	// ProxyID 让这一个模型走自己的代理；0 = 跟随渠道。
-	// 用值类型即可：白名单是整表提交，0 的语义就是「跟随渠道」，不存在歧义。
-	ProxyID uint `json:"proxy_id"`
-	// ---- 渠道定价属性 ----
-	// 单价已于 2026-10-27 迁到模型级（model.ModelPrice）：白名单行只保留
-	// 倍率与时段规则，它们才是「这条渠道相对标价怎么算」的表达。
+	// ---- 渠道倍率属性 ----
+	// 基准单价只来自内置美元价格目录：白名单行只保留倍率与时段规则，
+	// 它们表达的正是「这条渠道相对标价怎么算」。
 	// Multiplier 用指针区分「没传」与「显式填 0」；0 与不传都归一成 1
 	Multiplier *float64       `json:"multiplier"`
 	PeakRules  model.JSONList `json:"peak_rules"`
-	// SupportedEfforts 是这一行对外声明的思考档位（/v1/models 用）。
-	// 用指针区分「没传」与「显式清空」：整表提交时没传表示「这次不动它」，
-	// 空数组表示「清掉、回落到按协议推导」—— 两者都归一成 nil 落库，
-	// 但单条绑定接口（bindPayload）靠指针避免把已配的档位静默抹掉。
-	SupportedEfforts *model.StringList `json:"supported_efforts"`
 }
 
 // channelPayload 是渠道的写入载荷。
@@ -146,10 +142,6 @@ type channelPayload struct {
 	Name     string `json:"name"`
 	Protocol string `json:"protocol"`
 	BaseURL  string `json:"base_url"`
-	// Currency 是这条渠道的记账币种（人民币渠道填 CNY）。它决定价格字段的
-	// 单位，也决定这笔调用在日志与看板里算到哪个币种下面；空值按美元处理，
-	// 与数据列的默认值保持一致（见 model.Channel.Currency）
-	Currency string `json:"currency"`
 	APIKey   string `json:"api_key"`
 	// ProxyID 走哪个出站代理；0 = 直连。
 	//
@@ -160,132 +152,27 @@ type channelPayload struct {
 	ProxyID *uint `json:"proxy_id"`
 	// Icon 是渠道图标；传空字符串表示「清空，回到默认图标」，
 	// 所以同样要用指针才能区分「清空」与「这次不提图标」
-	Icon      *string          `json:"icon"`
-	Enabled   *bool            `json:"enabled"`
-	Slots     model.JSONList   `json:"available_slots"`
-	ExtraConf model.JSONMap    `json:"extra_config"`
-	CustomMap model.JSONMap    `json:"custom_mapping"`
-	Monitor   string           `json:"monitor_type"`
-	Models    *[]whitelistItem `json:"models"`
+	Icon      *string              `json:"icon"`
+	Enabled   *bool                `json:"enabled"`
+	Slots     model.JSONList       `json:"available_slots"`
+	ExtraConf model.JSONMap        `json:"extra_config"`
+	CustomMap model.JSONMap        `json:"custom_mapping"`
+	Monitor   string               `json:"monitor_type"`
+	Models    *[]whitelistItem     `json:"models"`
+	Keys      *[]channelKeyPayload `json:"keys"`
 }
 
-// validateDefaultModel 校验「默认模型映射」的配置配得上套。
-//
-// 前端也会拦（保存前 message.warning），但后端必须也拦：接口不是只有界面在用，
-// 脚本与备份导入都在打。拦的是三种「配了但不会生效」的状态：
-//
-//  1. 开关开着但模型名空 —— 路由侧把它等同于没开（见 relay.ChannelDefaultModel），
-//     保存成功等于给用户一个假象，而表现又是那个 2ms 的 502。
-//  2. 指定的模型不在该渠道白名单里 —— 候选查询按
-//     channel_models.public_name = extra_config->>'default_model' 做 JOIN 匹配，
-//     匹配不到就不成为兜底候选。这条更隐蔽：白名单看着是配好的，只是没配这个名字。
-//  3. 指定的模型在白名单里但那一行停用了 —— 候选查询的 JOIN 还要求
-//     channel_models.enabled = true。同一张表单里「先选好兜底目标、再回白名单
-//     把那一行停用」完全可能发生，前端下拉框只列启用行，但那只防住选择的
-//     那一刻，防不住之后停用，所以必须在保存时按整表状态再拦一次。
-//
-// 判据复用 relay 侧的读取函数，与路由一字不差 —— 两边各写一份迟早漂移，
-// 而漂移的表现正是「保存时说没问题、路由里不生效」。
-func validateDefaultModel(extra map[string]any, whitelist []model.ChannelModel) error {
-	if !relay.ChannelDefaultModelEnabled(extra) {
-		// 开关关着（或压根没配）：这时 default_model 里残留什么都不影响路由，
-		// ChannelDefaultModel 不会认它，不必拦住保存
+func stripDefaultModelMapping(extra model.JSONMap) model.JSONMap {
+	if extra == nil {
 		return nil
 	}
-	name, on := relay.ChannelDefaultModel(extra)
-	if !on {
-		return errors.New("开了「默认模型映射」但没填默认模型名；不填的话这个开关不会生效")
-	}
-	for _, it := range whitelist {
-		if strings.TrimSpace(it.PublicName) != name {
-			continue
-		}
-		if it.Enabled {
-			return nil
-		}
-		return errors.New("默认模型 " + name + " 在白名单里但处于停用状态：停用的行不参与兜底，请启用那一行或另选模型")
-	}
-	return fmt.Errorf("默认模型 %s 不在这条渠道的白名单里；兜底请求靠它去匹配白名单行，配不上就不会生效", name)
-}
-
-// validateDefaultModelOnUpdate 用「更新之后」的状态校验默认模型映射。
-//
-// 更新是部分字段语义：本次没传的那一半要取库里现有的，否则两种漏检都会发生 ——
-// 只交白名单时（把默认模型那一行删掉）不报错、只交 extra_config 时
-// （指定一个白名单里没有的模型）也不报错，两者都让兜底静默失效。
-func (s *Server) validateDefaultModelOnUpdate(id uint, p channelPayload, whitelist []model.ChannelModel) error {
-	// 两边都传了就不必查库 —— 绝大多数保存走这条，省一次往返
-	if p.Models != nil && p.ExtraConf != nil {
-		return validateDefaultModel(p.ExtraConf, whitelist)
-	}
-
-	var existing model.Channel
-	if err := s.deps.Store.DB().Select("id", "extra_config").First(&existing, id).Error; err != nil {
-		// 渠道不存在由后面的事务路径统一报错（它本来就要查一次），这里不抢答
-		return nil
-	}
-	extra := effectiveDefaultModelExtra(existing.ExtraConfig, p.ExtraConf)
-
-	// 校验要用**更新之后**的白名单整行（含启用状态，见 validateDefaultModel
-	// 对停用行的拦截）。本次没交白名单就取库里现有的
-	if p.Models == nil {
-		var rows []model.ChannelModel
-		if err := s.deps.Store.DB().Model(&model.ChannelModel{}).
-			Where("channel_id = ?", id).Find(&rows).Error; err != nil {
-			return nil
-		}
-		whitelist = rows
-	}
-	return validateDefaultModel(extra, whitelist)
-}
-
-// effectiveDefaultModelExtra 算出这条渠道在本次更新**之后**的 extra_config。
-//
-// 更新是部分字段语义：没传 extra_config 表示「这次不动它」，那就得拿库里
-// 现成的那份来校验 —— 否则「只改白名单、不动默认映射」这种常见操作会校验不到，
-// 于是用户把默认模型那一行从白名单里删掉时不会报错，兜底静默失效。
-func effectiveDefaultModelExtra(existing model.JSONMap, incoming model.JSONMap) map[string]any {
-	if incoming != nil {
-		return incoming
-	}
-	return existing
-}
-
-// validateWhitelistProxies 校验白名单里引用的代理都存在。
-//
-// 刻意不塞进 normalizeWhitelist：那是个纯函数（有单测直接调），
-// 不该为了查库把单测也拖成数据库测试。
-func (s *Server) validateWhitelistProxies(items []model.ChannelModel) error {
-	// 去重后一次 IN 查询：逐条 COUNT 在白名单几十条时是几十次 DB 往返，
-	// 而这是每次渠道保存都要走的路径
-	ids := map[uint]bool{}
-	for _, it := range items {
-		if it.ProxyID != 0 {
-			ids[it.ProxyID] = true
+	clean := model.JSONMap{}
+	for k, v := range extra {
+		if k != "default_model" && k != "default_model_enabled" {
+			clean[k] = v
 		}
 	}
-	if len(ids) == 0 {
-		return nil
-	}
-	idList := make([]uint, 0, len(ids))
-	for id := range ids {
-		idList = append(idList, id)
-	}
-	var found []uint
-	if err := s.deps.Store.DB().Model(&model.Proxy{}).
-		Where("id IN ?", idList).Pluck("id", &found).Error; err != nil {
-		return err
-	}
-	exist := make(map[uint]bool, len(found))
-	for _, id := range found {
-		exist[id] = true
-	}
-	for _, it := range items {
-		if it.ProxyID != 0 && !exist[it.ProxyID] {
-			return fmt.Errorf("模型 %s 指定的代理 #%d 不存在", it.PublicName, it.ProxyID)
-		}
-	}
-	return nil
+	return clean
 }
 
 // normalizeWhitelist 校验并规整白名单：对外名必填、同渠道内不重复、上游名留空则同名。
@@ -310,17 +197,13 @@ func normalizeWhitelist(items []whitelistItem) ([]model.ChannelModel, error) {
 			enabled = *it.Enabled
 		}
 		row := model.ChannelModel{
-			PublicName: name, UpstreamName: upstream, Enabled: enabled, ProxyID: it.ProxyID,
+			PublicName: name, UpstreamName: upstream, Enabled: enabled,
 		}
-		// 档位：整表提交时「没传」与「空数组」都是「回落到按协议推导」，
-		// 归一成 nil 落库（读侧把 nil 与空数组一视同仁，见 relay.SupportedEfforts）
-		if it.SupportedEfforts != nil {
-			row.SupportedEfforts = convert.NormalizeEfforts(*it.SupportedEfforts)
-		}
-		// 价格与模型一起提交（见 applyPriceFields）：校验失败时整表都不写，
-		// 免得出现「模型加进去了、价格没保存」这种半截状态
+		// 模型档位与模型级代理已移除：丢弃旧客户端传入值，运行时分别由内置目录与渠道代理决定。
+		// 倍率与时段规则随模型一起提交（见 applyPriceFields）：校验失败时整表都不写，
+		// 免得出现「模型加进去了、倍率没保存」这种半截状态
 		if err := applyPriceFields(&row, it); err != nil {
-			return nil, fmt.Errorf("模型 %s 的价格有误: %w", name, err)
+			return nil, fmt.Errorf("模型 %s 的倍率配置有误: %w", name, err)
 		}
 		out = append(out, row)
 	}
@@ -340,10 +223,6 @@ func (s *Server) bindWhitelist(c *gin.Context, items []whitelistItem) ([]model.C
 		writeUpstreamError(c, http.StatusBadRequest, err.Error(), "invalid_request_error")
 		return nil, false
 	}
-	if verr := s.validateWhitelistProxies(rows); verr != nil {
-		writeUpstreamError(c, http.StatusBadRequest, verr.Error(), "invalid_request_error")
-		return nil, false
-	}
 	return rows, true
 }
 
@@ -358,14 +237,13 @@ func (s *Server) invalidatePricing() {
 	}
 }
 
-// wipedPrices 找出 next 相对 old 被清零（非 0 → 0）的价格属性，返回人话描述。
+// wipedPrices 找出 next 相对 old 被清零（非 0 → 0）的倍率，返回人话描述。
 //
 // 刻意做成纯函数：它直接决定 WARN 日志的内容，误报（原值就是 0）与漏报
 // （改值没清零）都会毁掉这条排查线索，所以拉出来单独测。
 //
-// 2026-10-27 起单价已迁到模型级，本函数只剩倍率一项 —— 它的作用从
-// 「保住价格」变成「保住倍率」：倍率被清零意味着这条渠道的加价规则消失，
-// 同样属于「界面上点了保存、账单口径变了却没人知道」的那类事。
+// 基准单价只来自内置美元目录后，本函数只剩倍率一项：倍率被清零意味着
+// 这条渠道的加价规则消失，属于「界面上点了保存、账单口径变了却没人知道」的那类事。
 func wipedPrices(oldRow, next model.ChannelModel) []string {
 	out := make([]string, 0, 1)
 	if oldRow.Multiplier != 0 && next.Multiplier == 0 {
@@ -378,8 +256,8 @@ func wipedPrices(oldRow, next model.ChannelModel) []string {
 // 整体替换而不是逐条 diff：白名单在界面上就是一张表，一次提交一整张表，
 // 不会出现「删了两条、加了一条，结果只生效一半」的中间状态。
 func replaceChannelModels(tx *gorm.DB, channelID uint, items []model.ChannelModel) error {
-	// DELETE 会把旧行连同价格一起带走，所以替换前先读一遍旧价：
-	// 「原来有价、这次提交变 0」的都要点名 —— 清空价格是合法操作，不拦，
+	// DELETE 会把旧行连同倍率一起带走，所以替换前先读一遍旧行：
+	// 「原来有倍率、这次提交变 0」的都要点名 —— 清空倍率是合法操作，不拦，
 	// 但这类变化曾以「输入价莫名变 0」的事故形态出现过（2026-09-20），
 	// 当时只能去请求日志的定价快照里逐条倒查，有这行日志一眼定位
 	var old []model.ChannelModel
@@ -419,7 +297,7 @@ func replaceChannelModels(tx *gorm.DB, channelID uint, items []model.ChannelMode
 			continue
 		}
 		if wiped := wipedPrices(o, items[i]); len(wiped) > 0 {
-			slog.Warn("渠道模型单价被清零，请确认是否有意操作",
+			slog.Warn("渠道模型倍率被清零，请确认是否有意操作",
 				"channel", chName, "channel_id", channelID,
 				"model", items[i].PublicName, "cleared", strings.Join(wiped, "、"))
 		}
@@ -435,16 +313,12 @@ type channelListItem struct {
 	model.Channel
 	Models     []string `json:"models"`
 	ModelCount int      `json:"model_count"`
-	// UnpricedCount 是白名单里还没配价的条数。由服务端算而不是前端遍历：
-	// 判据（四个单价全 0 且没有倍率）必须与计价引擎一字不差，
-	// 两边各写一份迟早会不一致
+	KeyCount   int      `json:"key_count"`
+	Keys       []gin.H  `json:"keys"`
+	// UnpricedCount 是启用白名单里在内置美元价格目录中匹配不到的条数。
+	// 判据必须与计价引擎一字不差（pricing.BuiltinCatalog().MatchChannel），
+	// 未定价统计仍按内置目录计算；不再维护默认模型映射字段。
 	UnpricedCount int `json:"unpriced_count"`
-	// FallbackModel 是这条渠道「默认模型映射」指定的模型名（没开则为空）。
-	//
-	// 由 relay.ChannelDefaultModel 算，与路由侧同一出口 —— 列表显示的和
-	// 实际生效的必须是同一个判断，否则会出现「界面上标着兜底、路由里没兜底」。
-	// 它回答的是「客户端的模型名没命中白名单时，这条渠道会用什么接单」。
-	FallbackModel string `json:"fallback_model"`
 	// LastUsedAt 是这条渠道最近一次实际承接请求的时间（没有则为 null）。
 	//
 	// 取自请求日志而不是渠道行上的字段：日志里记的是**最终承接这次请求的渠道**
@@ -474,54 +348,17 @@ func (s *Server) listChannels(c *gin.Context) {
 		ids = append(ids, ch.ID)
 	}
 	names := map[uint][]string{}
-	enabledNames := map[uint]map[string]bool{}
-	unpriced := map[uint]int{}
+	unmatched := map[uint]int{}
 	if len(ids) > 0 {
 		var rows []model.ChannelModel
-		if err := db.Where("channel_id IN ?", ids).Order("public_name").Find(&rows).Error; err != nil {
+		if err := db.Where(model.HasChannelKey).Where("channel_id IN ? AND enabled = true", ids).Order("public_name").Find(&rows).Error; err != nil {
 			writeInternalError(c, err)
 			return
 		}
-		// 「没配价」的判定要查模型级价格表（2026-10-27 起单价不再挂在
-		// 白名单行上）。一次把全表读成 map，比每行查一次库省事。
-		// 判定口径与该渠道币种有关：人民币渠道要看人民币那一档配没配。
-		pricedModels := map[string]model.ModelPrice{}
-		var priceRows []model.ModelPrice
-		if err := db.Find(&priceRows).Error; err == nil {
-			for _, p := range priceRows {
-				pricedModels[p.ModelName] = p
-			}
-		}
-		// 渠道币种也提前建 map：下面每一行都要用，而 currencyOfChannel
-		// 是线性扫描 —— 白名单几百行 × 渠道几十条就是上万次比较，
-		// 全在同一层循环里重复做。
-		currencyByChannel := make(map[uint]string, len(channels))
-		for _, ch := range channels {
-			cur := model.CurrencyUSD
-			if c, ok := model.NormalizeCurrency(ch.Currency); ok {
-				cur = c
-			}
-			currencyByChannel[ch.ID] = cur
-		}
 		for _, r := range rows {
 			names[r.ChannelID] = append(names[r.ChannelID], r.PublicName)
-			if r.Enabled {
-				if enabledNames[r.ChannelID] == nil {
-					enabledNames[r.ChannelID] = map[string]bool{}
-				}
-				enabledNames[r.ChannelID][r.PublicName] = true
-			}
-			// 「没配价」= 该模型在该渠道币种下四档全 0，且没有倍率。
-			// 列表上要显式提示条数 —— 漏配价的后果是这笔调用被记成 0 元，
-			// 账面上完全看不出异常，只能靠这里点名
-			noPrice := true
-			if p, ok := pricedModels[r.PublicName]; ok {
-				noPrice = p.PriceFor(currencyByChannel[r.ChannelID]).IsZero()
-			}
-			if noPrice && r.Multiplier <= 1 {
-				unpriced[r.ChannelID]++
-			}
 		}
+		unmatched = countUnmatchedBuiltin(rows)
 	}
 
 	// 最近调用时间：一次聚合查出这批渠道各自最后一次被用上的时刻。
@@ -546,8 +383,21 @@ func (s *Server) listChannels(c *gin.Context) {
 		}
 	}
 
+	keySummaries := map[uint][]gin.H{}
+	if len(ids) > 0 {
+		var keys []model.ChannelKey
+		if err := db.Where("channel_id IN ?", ids).Order("priority, id").Find(&keys).Error; err != nil {
+			writeInternalError(c, err)
+			return
+		}
+		for _, k := range keys {
+
+			keySummaries[k.ChannelID] = append(keySummaries[k.ChannelID], s.channelKeyResponse(k))
+		}
+	}
+
 	items := make([]channelListItem, 0, len(channels))
-	// 运行期快照一次取全（内存读，O(渠道数)），再按 id 分发到各行。
+
 	// 没进快照的渠道兜一份零值：列表这一列要回答的是「此刻能不能被路由到」，
 	// 「从来没接过活」与「冷却已结束」在界面上都是同一句话（一切正常），
 	// 留 nil 反而让前端要写两种分支
@@ -556,6 +406,9 @@ func (s *Server) listChannels(c *gin.Context) {
 		runtimeByID = s.deps.State.Snapshot(time.Now())
 	}
 	for _, ch := range channels {
+		if keys := keySummaries[ch.ID]; len(keys) == 1 {
+			ch.APIKeyHint, _ = keys[0]["api_key_hint"].(string)
+		}
 		list := names[ch.ID]
 		if list == nil {
 			list = []string{}
@@ -565,33 +418,33 @@ func (s *Server) listChannels(c *gin.Context) {
 			rt = relay.ChannelRuntime{}
 		}
 		items = append(items, channelListItem{
-			Channel: ch, Models: list, ModelCount: len(list),
-			UnpricedCount: unpriced[ch.ID],
-			FallbackModel: fallbackModelOf(ch, enabledNames[ch.ID]),
+			Channel: channelForList(ch), Models: list, ModelCount: len(list), KeyCount: len(keySummaries[ch.ID]), Keys: keySummaries[ch.ID],
+			UnpricedCount: unmatched[ch.ID],
 			LastUsedAt:    lastUsed[ch.ID], Runtime: &rt,
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items, "total": len(items)})
 }
 
-// fallbackModelOf 取这条渠道实际生效的默认模型名（没开则为空串）。
-//
-// enabledNames 是该渠道白名单里**启用中**的对外名集合（与路由 JOIN 的
-// public_name + enabled 条件同口径）。目标行不在其中时返回空串 ——
-// 那是「开了但配不上」的半残状态，兜底不会生效，亮着「兜底」胶囊
-// 只会让人以为它在工作。半残状态可能来自备份导入（导入路径不走
-// validateDefaultModel，靠事后剥离兜底，见 admin_backup.go）或直接改库，
-// 「保存时拦住了、库里不可能有」这个假设并不成立；真出现时，
-// 失败提示里的 brokenFallbackCount 会点名。
-func fallbackModelOf(ch model.Channel, enabledNames map[string]bool) string {
-	name, on := relay.ChannelDefaultModel(ch.ExtraConfig)
-	if !on {
-		return ""
+// channelForList 返回列表响应用的渠道副本：币种统一展示为 USD（旧数据可能是历史值）。
+func channelForList(ch model.Channel) model.Channel {
+	ch.Currency = model.CurrencyUSD
+	return ch
+}
+
+// countUnmatchedBuiltin 统计各渠道启用白名单里在内置美元价格目录中匹配不到的条数。
+// 判据由 pricing.BuiltinCatalog().MatchChannel 给出，与倍率无关。
+func countUnmatchedBuiltin(rows []model.ChannelModel) map[uint]int {
+	out := map[uint]int{}
+	for _, r := range rows {
+		if !r.Enabled {
+			continue
+		}
+		if _, ok := pricing.BuiltinCatalog().MatchChannel(r); !ok {
+			out[r.ChannelID]++
+		}
 	}
-	if !enabledNames[name] {
-		return ""
-	}
-	return name
+	return out
 }
 
 func (s *Server) createChannel(c *gin.Context) {
@@ -607,16 +460,7 @@ func (s *Server) createChannel(c *gin.Context) {
 	if p.Protocol == "" {
 		p.Protocol = model.ProtocolOpenAIChat
 	}
-	currency, ok := model.NormalizeCurrency(p.Currency)
-	if !ok {
-		if strings.TrimSpace(p.Currency) != "" {
-			writeUpstreamError(c, http.StatusBadRequest, "不支持的币种："+p.Currency+"（可选 "+strings.Join(model.SupportedCurrencies, " / ")+"）", "invalid_request_error")
-			return
-		}
-		// 没传币种 = 按历史口径（美元）处理：这里的默认值必须与数据列的
-		// 默认值一致，否则同一个渠道经界面创建和经脚本创建会是两种币种
-		currency = model.CurrencyUSD
-	}
+	p.ExtraConf = stripDefaultModelMapping(p.ExtraConf)
 	// 代理存在性在这里校验：填一个不存在的 id，转发时才发现的话，
 	// 表现是「渠道莫名其妙不通」，而配置看起来完全正常
 	proxyID := uint(0)
@@ -636,18 +480,6 @@ func (s *Server) createChannel(c *gin.Context) {
 		}
 		whitelist = items
 	}
-	// 默认模型映射要对着**本次提交的白名单**校验：指定的模型必须在白名单里
-	// 且启用，否则候选查询的 JOIN 匹配不到它，兜底不会生效（见 validateDefaultModel）
-	if verr := validateDefaultModel(p.ExtraConf, whitelist); verr != nil {
-		writeUpstreamError(c, http.StatusBadRequest, verr.Error(), "invalid_request_error")
-		return
-	}
-
-	enc, err := s.deps.Cipher.Encrypt(strings.TrimSpace(p.APIKey))
-	if err != nil {
-		writeUpstreamError(c, http.StatusInternalServerError, "密钥加密失败: "+err.Error(), "internal_error")
-		return
-	}
 
 	enabled := true
 	if p.Enabled != nil {
@@ -656,10 +488,10 @@ func (s *Server) createChannel(c *gin.Context) {
 	ch := model.Channel{
 		Name:     p.Name,
 		Protocol: p.Protocol, BaseURL: strings.TrimRight(strings.TrimSpace(p.BaseURL), "/"),
-		Currency:  currency,
-		APIKeyEnc: enc, APIKeyHint: secure.MaskKey(p.APIKey),
-		Enabled: enabled, MonitorType: orDefault(p.Monitor, "none"),
-		Slots: p.Slots, ExtraConfig: p.ExtraConf, CustomMap: p.CustomMap,
+		Currency: model.CurrencyUSD,
+		Slots:    p.Slots,
+		Enabled:  enabled, MonitorType: orDefault(p.Monitor, "none"),
+		ExtraConfig: stripDefaultModelMapping(p.ExtraConf), CustomMap: p.CustomMap,
 		// 建渠道时就把代理带上：漏了它的话，界面上选了代理、保存也成功，
 		// 但库里还是 0（直连）—— 表现为「配了代理却不走代理」（实测踩过）
 		ProxyID:      proxyID,
@@ -674,14 +506,19 @@ func (s *Server) createChannel(c *gin.Context) {
 		if err := tx.Create(&ch).Error; err != nil {
 			return err
 		}
-		// 白名单随渠道一起建：建渠道时就能把「这条渠道能跑哪些模型」填完，
-		// 不用再回列表点一次「模型」
 		if p.Models != nil {
-			return replaceChannelModels(tx, ch.ID, whitelist)
+			if err := replaceChannelModels(tx, ch.ID, whitelist); err != nil {
+				return err
+			}
 		}
-		return nil
+		// 兼容旧版新建渠道时留空 API Key 表示免密。更新路径不能隐式创建免密凭据。
+		if p.Keys == nil && strings.TrimSpace(p.APIKey) == "" {
+			name := "默认密钥"
+			p.Keys = &[]channelKeyPayload{{Name: &name, NoAuth: true, Models: model.StringList{}}}
+		}
+		return s.syncChannelKeys(tx, ch.ID, p.Keys, p.APIKey, nil)
 	}); err != nil {
-		writeInternalError(c, err)
+		writeChannelError(c, err)
 		return
 	}
 	s.invalidatePricing()
@@ -709,16 +546,6 @@ func (s *Server) updateChannel(c *gin.Context) {
 	if p.Protocol != "" {
 		updates["protocol"] = p.Protocol
 	}
-	if p.Currency != "" {
-		currency, ok := model.NormalizeCurrency(p.Currency)
-		if !ok {
-			writeUpstreamError(c, http.StatusBadRequest, "不支持的币种："+p.Currency+"（可选 "+strings.Join(model.SupportedCurrencies, " / ")+"）", "invalid_request_error")
-			return
-		}
-		// 改币种只影响之后的账：历史日志各自带着当时的币种快照，
-		// 不会因为这次改动被重新解释（也**不会**自动换算已有的价格）
-		updates["currency"] = currency
-	}
 	if p.ProxyID != nil {
 		if err := checkProxyExists(s, *p.ProxyID); err != nil {
 			writeUpstreamError(c, http.StatusBadRequest, err.Error(), "invalid_request_error")
@@ -736,26 +563,18 @@ func (s *Server) updateChannel(c *gin.Context) {
 		updates["slots"] = p.Slots
 	}
 	if p.ExtraConf != nil {
-		updates["extra_config"] = p.ExtraConf
+		updates["extra_config"] = stripDefaultModelMapping(p.ExtraConf)
 	}
 	if p.CustomMap != nil {
 		updates["custom_map"] = p.CustomMap
 	}
-	// 密钥留空表示不修改，避免误清空
-	if strings.TrimSpace(p.APIKey) != "" {
-		enc, err := s.deps.Cipher.Encrypt(strings.TrimSpace(p.APIKey))
-		if err != nil {
-			writeUpstreamError(c, http.StatusInternalServerError, "密钥加密失败: "+err.Error(), "internal_error")
-			return
-		}
-		updates["api_key_enc"] = enc
-		updates["api_key_hint"] = secure.MaskKey(p.APIKey)
-	}
-	// 只改白名单（改完模型点保存）也是合法请求，所以不能只看 updates 是否为空
-	if len(updates) == 0 && p.Models == nil {
+	if len(updates) == 0 && p.Models == nil && p.Keys == nil && strings.TrimSpace(p.APIKey) == "" {
 		writeUpstreamError(c, http.StatusBadRequest, "没有需要更新的字段", "invalid_request_error")
 		return
 	}
+	// 计价统一按美元：任何有效更新都把历史币种归一成 USD。放在空更新校验之后，
+	// 避免这个无条件字段把「没有任何字段要更新」的请求变成成功。
+	updates["currency"] = model.CurrencyUSD
 	var whitelist []model.ChannelModel
 	if p.Models != nil {
 		items, ok := s.bindWhitelist(c, *p.Models)
@@ -764,44 +583,29 @@ func (s *Server) updateChannel(c *gin.Context) {
 		}
 		whitelist = items
 	}
-	// 默认模型映射的校验要用**更新之后**的状态：本次没传的字段取库里现有的。
-	// 少取一边就会出现两种漏检 —— 只改白名单时（把默认模型那行删掉）不报错、
-	// 或只改 extra_config 时（指定一个白名单里没有的模型）不报错，
-	// 两者都让兜底静默失效。
-	if verr := s.validateDefaultModelOnUpdate(id, p, whitelist); verr != nil {
-		writeUpstreamError(c, http.StatusBadRequest, verr.Error(), "invalid_request_error")
-		return
-	}
-	// 渠道字段与白名单放同一个事务：白名单是整表替换，
-	// 中途失败留下「渠道改了、白名单没改」会让人以为保存没生效
+	var reset []uint
 	err := s.deps.Store.DB().Transaction(func(tx *gorm.DB) error {
-		if len(updates) > 0 {
-			if err := applyUpdates(tx, &model.Channel{}, id, updates); err != nil {
+		// 渠道行更新同时加锁，模型与凭据校验都针对事务内的新状态。
+		if err := applyUpdates(tx, &model.Channel{}, id, updates); err != nil {
+			return err
+		}
+		if p.Models != nil {
+			if err := replaceChannelModels(tx, id, whitelist); err != nil {
 				return err
-			}
-		} else {
-			// 一个渠道字段都不改时 applyUpdates 无事可做，但仍要确认渠道存在，
-			// 否则会给一个不存在的 id 建出一堆孤儿白名单
-			var n int64
-			if err := tx.Model(&model.Channel{}).Where("id = ?", id).Count(&n).Error; err != nil {
-				return err
-			}
-			if n == 0 {
-				return gorm.ErrRecordNotFound
 			}
 		}
-
-		if p.Models != nil {
-			return replaceChannelModels(tx, id, whitelist)
+		if p.Keys != nil || p.Models != nil || strings.TrimSpace(p.APIKey) != "" {
+			return s.syncChannelKeys(tx, id, p.Keys, p.APIKey, &reset)
 		}
 		return nil
 	})
 	if err != nil {
-		writeUpdateError(c, err)
+		writeChannelError(c, err)
 		return
 	}
+	s.resetKeyCooldowns(reset)
 	s.invalidatePricing()
-	c.JSON(http.StatusOK, gin.H{"id": id, "updated": len(updates), "models_replaced": p.Models != nil})
+	c.JSON(http.StatusOK, gin.H{"id": id, "updated": len(updates), "models_replaced": p.Models != nil, "keys_replaced": p.Keys != nil})
 }
 
 // modelAllowed 判断模型是否在密钥白名单内。白名单为空表示不限制。
@@ -942,20 +746,16 @@ type bindPayload struct {
 	PublicName   string `json:"public_name"`
 	UpstreamName string `json:"upstream_name"`
 	Enabled      *bool  `json:"enabled"`
-	ProxyID      uint   `json:"proxy_id"`
-	// 渠道定价属性与 whitelistItem 一致，见那里的说明
+	// 渠道倍率属性与 whitelistItem 一致，见那里的说明
 	Multiplier *float64       `json:"multiplier"`
 	PeakRules  model.JSONList `json:"peak_rules"`
-	// 与 whitelistItem 同名字段同语义：nil = 这次不动它
-	SupportedEfforts *model.StringList `json:"supported_efforts"`
 }
 
 func (p bindPayload) whitelistItem() whitelistItem {
 	return whitelistItem{
 		PublicName: p.PublicName, UpstreamName: p.UpstreamName,
-		Enabled: p.Enabled, ProxyID: p.ProxyID,
+		Enabled:    p.Enabled,
 		Multiplier: p.Multiplier, PeakRules: p.PeakRules,
-		SupportedEfforts: p.SupportedEfforts,
 	}
 }
 
@@ -977,24 +777,16 @@ func (s *Server) replaceChannelModelsAPI(c *gin.Context) {
 		return
 	}
 	db := s.deps.Store.DB()
-	var ch model.Channel
-	if err := db.First(&ch, id).Error; err != nil {
-		writeUpstreamError(c, http.StatusNotFound, "渠道不存在", "not_found_error")
-		return
-	}
-	// 兜底目标校验：这里是「整表替换」那条路，也是渠道列表那个白名单编辑器
-	// 实际提交的端点（frontend 的 PUT /channels/:id/models）。在这一路上把兜底
-	// 目标删掉或停用，与在渠道表单里做同一件事同因同果 —— 兜底的候选查询按
-	// public_name JOIN 白名单，匹配不到就不生效。只在表单那条路拦，等于把
-	// 刚修好的兜底又从侧门打开一次（第三轮审查 B-中1）。
-	if verr := validateDefaultModel(ch.ExtraConfig, items); verr != nil {
-		writeUpstreamError(c, http.StatusBadRequest, verr.Error(), "invalid_request_error")
-		return
-	}
 	if err := db.Transaction(func(tx *gorm.DB) error {
-		return replaceChannelModels(tx, id, items)
+		if err := lockChannel(tx, id); err != nil {
+			return err
+		}
+		if err := replaceChannelModels(tx, id, items); err != nil {
+			return err
+		}
+		return s.syncChannelKeys(tx, id, nil, "", nil)
 	}); err != nil {
-		writeInternalError(c, err)
+		writeChannelError(c, err)
 		return
 	}
 	s.invalidatePricing()
@@ -1028,20 +820,6 @@ func (s *Server) bindChannelModel(c *gin.Context) {
 		return
 	}
 
-	// 兜底目标校验，按「这次绑定之后」的整表算（第三轮审查 B-中1）：
-	// 单条 POST 是唯一能把某行 enabled 从 true 改成 false 的入口（见下面的零值注释），
-	// 把兜底目标那一行停用同样会让兜底静默失效，所以判据必须用改动后的形态，
-	// 不能拿库里的现状糊弄过去
-	var rows []model.ChannelModel
-	if err := db.Where("channel_id = ?", id).Find(&rows).Error; err != nil {
-		writeInternalError(c, err)
-		return
-	}
-	if verr := validateDefaultModel(ch.ExtraConfig, whitelistAfterBind(rows, item)); verr != nil {
-		writeUpstreamError(c, http.StatusBadRequest, verr.Error(), "invalid_request_error")
-		return
-	}
-
 	// 同渠道内对外名唯一：重复添加视为「改上游名/启用状态」，而不是塞第二条。
 	//
 	// 这里刻意不用 FirstOrCreate + Assign：Assign 的结构体走的是零值跳过逻辑，
@@ -1051,15 +829,11 @@ func (s *Server) bindChannelModel(c *gin.Context) {
 	err := db.Where("channel_id = ? AND public_name = ?", id, item.PublicName).First(&binding).Error
 	switch {
 	case errors.Is(err, gorm.ErrRecordNotFound):
-		// 倍率、时段规则、代理都从 item 整块拷过来：item 已经过 normalizeWhitelist
-		// （规则在那里校验并归一），漏拷任何一项都会表现为
-		// 「接口返回了新的绑定，但那一项没保存」——ProxyID 就曾经这样丢过
+
 		binding = model.ChannelModel{
 			ChannelID: id, PublicName: item.PublicName,
 			UpstreamName: item.UpstreamName, Enabled: item.Enabled,
-			ProxyID:    item.ProxyID,
 			Multiplier: item.Multiplier, PeakRules: item.PeakRules,
-			SupportedEfforts: item.SupportedEfforts,
 		}
 		if err := db.Create(&binding).Error; err != nil {
 			writeInternalError(c, err)
@@ -1072,15 +846,6 @@ func (s *Server) bindChannelModel(c *gin.Context) {
 		updates := map[string]any{
 			"upstream_name": item.UpstreamName,
 			"enabled":       item.Enabled,
-			// proxy_id 也要写：0 表示跟随渠道，是合法值而非「没传」，
-			// 不补这行的话改绑定代理会被静默丢弃（价格不同：空载荷
-			// 等于 0，写它会清掉用户配好的价，所以那边刻意不动）
-			"proxy_id": item.ProxyID,
-		}
-		// 档位只在载荷真的带了才写：nil 表示「这次不动它」，
-		// 与价格同一个道理 —— 空载荷不该把用户配好的档位抹掉
-		if p.SupportedEfforts != nil {
-			updates["supported_efforts"] = item.SupportedEfforts
 		}
 		if err := db.Model(&binding).Updates(updates).Error; err != nil {
 			writeInternalError(c, err)
@@ -1088,12 +853,8 @@ func (s *Server) bindChannelModel(c *gin.Context) {
 		}
 		binding.UpstreamName = item.UpstreamName
 		binding.Enabled = item.Enabled
-		binding.ProxyID = item.ProxyID
-		if p.SupportedEfforts != nil {
-			binding.SupportedEfforts = item.SupportedEfforts
-		}
-		// 这里刻意不动价格：载荷里没传价格时是空字符串，按 applyPriceFields
-		// 的语义等于 0，会把用户配好的价格悄悄清掉。改价走整表提交那条路
+		// 这里刻意不动倍率与时段规则：单条绑定只改映射与开关，
+		// 它们走整表提交那条路
 	}
 	s.invalidatePricing()
 	c.JSON(http.StatusOK, binding)
@@ -1110,76 +871,24 @@ func (s *Server) unbindChannelModel(c *gin.Context) {
 		return
 	}
 	db := s.deps.Store.DB()
-	// 删之前先按「删完之后」的整表校验兜底目标（第三轮审查 B-中1）：白名单是
-	// 兜底目标的唯一登记处，从这儿删掉那一行，与在渠道表单里删掉同因同果 ——
-	// 候选查询 JOIN 不上就不再兜底。
-	//
-	// 这里刻意不「顺手把 extra_config 里的兜底配置剥掉」：静默改用户的配置正是
-	// 这轮修复要根除的那类毛病（与导入路径不同，导入必须放行才剥键，见
-	// stripBrokenFallbackConfigs）。删不掉时把话说明白，让用户自己改兜底或关开关。
-	var ch model.Channel
-	switch err := db.First(&ch, id).Error; {
-	case err == nil:
-		var rows []model.ChannelModel
-		if err := db.Where("channel_id = ?", id).Find(&rows).Error; err != nil {
-			writeInternalError(c, err)
-			return
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := lockChannel(tx, id); err != nil {
+			return err
 		}
-		if verr := validateDefaultModel(ch.ExtraConfig, whitelistAfterUnbind(rows, uint(bid))); verr != nil {
-			writeUpstreamError(c, http.StatusBadRequest, verr.Error(), "invalid_request_error")
-			return
+		res := tx.Where("id = ? AND channel_id = ?", bid, id).Delete(&model.ChannelModel{})
+		if res.Error != nil {
+			return res.Error
 		}
-	case errors.Is(err, gorm.ErrRecordNotFound):
-		// 渠道不存在：下面那条 DELETE 本来也删不到东西，保持既有的宽容语义（200）
-	default:
-		writeInternalError(c, err)
-		return
-	}
-
-	if err := db.Where("id = ? AND channel_id = ?", bid, id).
-		Delete(&model.ChannelModel{}).Error; err != nil {
-		writeInternalError(c, err)
+		if res.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return s.syncChannelKeys(tx, id, nil, "", nil)
+	}); err != nil {
+		writeChannelError(c, err)
 		return
 	}
 	s.invalidatePricing()
 	c.JSON(http.StatusOK, gin.H{"deleted": true})
-}
-
-// whitelistAfterBind 算出「这条绑定写进去之后」的白名单整表（只在内存里，不落库）。
-//
-// 单条 POST 对已存在的对外名是「改这一条」，对新的对外名是「加一条」，
-// 与落库那段的两分支同一语义；这里只要形态对得上，validateDefaultModel
-// 就能拿它当判据 —— 判据本身不在这里重写一遍。
-func whitelistAfterBind(rows []model.ChannelModel, item model.ChannelModel) []model.ChannelModel {
-	out := make([]model.ChannelModel, 0, len(rows)+1)
-	replaced := false
-	for _, r := range rows {
-		if r.PublicName == item.PublicName {
-			// 同渠道内对外名唯一，所以就地改启用状态即可（上游名/价格不影响兜底判定）
-			r.Enabled = item.Enabled
-			replaced = true
-		}
-		out = append(out, r)
-	}
-	if !replaced {
-		out = append(out, item)
-	}
-	return out
-}
-
-// whitelistAfterUnbind 算出「这条绑定删掉之后」的白名单整表。
-//
-// 只按主键剔除，不判断它是不是兜底目标：「谁是兜底目标、删了还配不配得上套」
-// 全交给 validateDefaultModel，免得这个判据在文件里长出第二份、日后各改各的。
-func whitelistAfterUnbind(rows []model.ChannelModel, bindingID uint) []model.ChannelModel {
-	out := make([]model.ChannelModel, 0, len(rows))
-	for _, r := range rows {
-		if r.ID == bindingID {
-			continue
-		}
-		out = append(out, r)
-	}
-	return out
 }
 
 // ============================ 密钥 ============================
@@ -1308,8 +1017,9 @@ func (s *Server) normalizeKeyRoutes(db *gorm.DB, models model.StringList, routes
 		PublicName string
 	}
 	if err := db.Model(&model.ChannelModel{}).
-		Select("channel_id, public_name").
-		Where("enabled = true AND channel_id IN ?", chIDs).
+		Select("channel_models.channel_id, channel_models.public_name").
+		Joins("JOIN channels ON channels.id = channel_models.channel_id AND channels.enabled = true").Where(model.HasChannelKey).
+		Where("channel_models.enabled = true AND channel_models.channel_id IN ?", chIDs).
 		Scan(&bindings).Error; err != nil {
 		return nil, nil, err
 	}
@@ -1321,7 +1031,7 @@ func (s *Server) normalizeKeyRoutes(db *gorm.DB, models model.StringList, routes
 		for _, id := range v.([]uint) {
 			key := strconv.FormatUint(uint64(id), 10) + "\x00" + name
 			if !hasModel[key] {
-				return nil, nil, fmt.Errorf("渠道 #%d 的模型白名单里没有 %s（或那一行已停用），不能作为它的候选渠道", id, name)
+				return nil, nil, fmt.Errorf("渠道 #%d 不能提供模型 %s，请检查渠道、模型及上游密钥的启用状态和范围", id, name)
 			}
 		}
 	}

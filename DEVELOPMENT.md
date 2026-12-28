@@ -1,6 +1,8 @@
 # 开发、验证与发布细节
 
 > 2026-09-27 从 README 拆出：README 只保留使用与快速上手，本文件收录面向维护者的完整细节 —— 本地开发的坑、实现取舍、验证脚本、发布流程与 UI 还原说明。
+>
+> **文档与代码对齐说明**：本文件按日期保留历史实现记录，当前行为以源码为准。已确认的当前变化包括：管理台六个管理页；前端主题为 `light` / `dark` + `auto` 三档；请求日志固定 `id DESC`，排序、看板导出/列设置/复制视角入口及渠道拖拽排序均已移除。下文相关旧节已加注记。
 
 ## 本地开发补充
 
@@ -49,9 +51,12 @@ rm -rf backend/internal/web/dist && cp -r frontend/dist backend/internal/web/dis
   （同一个链接发给谁、隔多久打开，看到的都是同一批记录）。
 - 旧地址 `/console/logs` 会带着 query 跳到看板，老的链接与书签仍然可用。
 
-### 排序与快速跳页（2026-09-24 加）
+### 排序与快速跳页（2026-09-24 加；排序 2026-10-27 已移除）
 
-耗时 / 费用 / 状态三列点表头即可按服务端排序（`sort=elapsed|cost|status`，
+> 当前代码日志列表固定 `id DESC`；前端表头排序按钮与后端 `logSortClause` /
+> `orderLogs` 链路已整体删除。分页器与快速跳页仍保留。以下为当时排序实现的记录。
+
+耗时 / 费用 / 状态三列曾可点表头按服务端排序（`sort=elapsed|cost|status`，
 带 `-` 前缀为降序），第三次点击回到「最新在前」。**排序必须由服务端做** ——
 前端只能排当前页那 20/50 条，而「最慢的一单」「最贵的一单」显然不在当前页。
 费用那一列另有一条口径：站里不做汇率换算，所以后端**先按币种分组、再在组内
@@ -295,7 +300,10 @@ URL 由**看板**持有（与 `trace_id` / `status_class` 同类），面板通�
 （或抽屉又弹回来，像是关不掉）。写 URL 用 `replace` 而不是 `push`：
 连看十条不该在历史里留下十条。
 
-### 导出按钮回到看板工具栏（2026-10-11）
+### 导出按钮回到看板工具栏（2026-10-11；2026-10-27 入口再移除）
+
+> 当前看板工具栏已没有导出按钮（连同列设置、复制视角链接一起移除）；导出接口
+> `GET /api/admin/logs/export` 仍保留。以下为当时实现记录。
 
 站主 2026-09-16 把导出从**日志面板**撤掉，理由是那张面板的 40px 标题栏整个要删
 （表体刚好能多放一整行）。现在它回到**看板工具栏**、做成图标 —— 与刷新、
@@ -308,6 +316,9 @@ URL 由**看板**持有（与 `trace_id` / `status_class` 同类），面板通�
 （几万行 CSV 全进内存，还要自己解析 `Content-Disposition` 里的文件名）。
 
 ### 分享一个「视角」而不只是地址（2026-10-11）
+
+> 当前看板界面已无「复制视角链接」按钮（2026-10-27 移除）；URL 深链读取与
+> 自动写入语义仍由看板保留。以下为当时实现记录。
 
 工具栏筛选项（时间范围 / 密钥 / 渠道 / 模型）**变化时不写地址栏**：每变一次就往历史里
 塞一条，返回键会变成「上一个筛选」而不是「上一个页面」。但「复制当前视角链接」
@@ -339,7 +350,10 @@ vs 一次带 offset 的全表扫描）。但界面上不处理的话，一屏几
 四张表的空态都分了这两支 —— 给错的话用户会去新建一个同名渠道，
 而他要找的那个其实就在库里。
 
-### 分页或搜索生效时锁住渠道拖拽排序（2026-10-11）
+### 分页或搜索生效时锁住渠道拖拽排序（2026-10-11；渠道拖拽已移除）
+
+> 2026-10-26 分组移除后，渠道自身不再有排序序号；渠道页的拖拽/键盘调序手柄已删除，
+> 转发顺序由每把密钥的「模型 → 有序候选渠道」决定。以下为当时实现记录。
 
 这一条是**数据完整性**问题，不是显示问题，所以单独记。
 
@@ -446,6 +460,10 @@ vs 一次带 offset 的全表扫描）。但界面上不处理的话，一屏几
 
 ### 窄屏列预设与侧栏形态记忆（2026-10-11）
 
+> 当前窄屏列规则以 `components/logColumnAutoHide.ts` 为准：按容器宽度依次自动隐藏
+> 「密钥 → 状态 → 客户端」，宽度恢复时依次回来；列设置 UI 入口已于 2026-10-27 移除，
+> 旧的用户隐藏偏好仍参与合并。以下为当时的列预设记录。
+
 - **列预设**：日志表 10 列在 1440 下正好铺满，而 ≤900px（侧栏收成图标栏那一档）
   可视宽度只剩 1000 出头 —— 一进页面就要横向拖。现在窄屏且**用户从未调整过**
   列显隐时，默认收起「速度 / 费用 / 密钥」三列（排障视角里第二眼的问题），
@@ -486,15 +504,16 @@ vs 一次带 offset 的全表扫描）。但界面上不处理的话，一屏几
 反馈，用户会以为页面卡了。可发现性靠 `aria-keyshortcuts` 与按钮的
 `title="刷新（快捷键 R）"`。
 
-### 渠道 API Key 那一格（2026-10-11）
+### 渠道多密钥（2026-12）
 
-- **`has_api_key` 这个后端字段不需要加。** 原计划是「后端加一个字段说明
-  这条渠道有没有配密钥」，动手前先读了一遍接口 —— 列表接口本来就下发
-  `api_key_hint`（`secure.MaskKey` 的产物，形如 `sk-abc...wxyz`），
-  而且它只在真正保存过密钥时才被写入（`admin.go:743-751`，留空表示不修改）。
-  所以 `!!api_key_hint` 就能回答那个问题，加字段等于把同一个事实存两遍，
-  而两份事实迟早会不一致。前端现在把掩码写进标签：
-  「API Key（已保存 sk-abc...wxyz，留空表示不修改）」。
+渠道管理表单用 `keys` 数组和 `models` 同事务保存。模型映射、倍率和并发上限仍属于渠道；每把上游密钥用 `models` 限定可用的对外名。`[]` 表示全部（包括以后新增的模型），新建凭据必须显式传 `models`，更新时省略范围表示保留；删除最后一个指定模型必须同步重选范围或删除凭据。每把凭据的 `protocol` 可覆盖渠道协议；省略时保留原值，显式传 `""` 恢复跟随渠道。转发、模型发现、连通性测试均按实际协议执行。下游调用密钥的 `model_channels` 格式不变。路由先按渠道顺序，再按密钥 `priority, id` 升序，在重试预算内故障转移。
+
+- `GET/POST /channels/:id/keys`、`PUT/DELETE /channels/:id/keys/:key_id` 操作渠道凭据。编辑必须保留原 ID，留空 `api_key` 保持原密文；新建免密凭据显式传 `no_auth: true`。最后一把启用密钥不能停用或删除，暂停整个渠道请使用渠道开关。
+- `GET /channels/:id/models/discover?key_id=…` 和 `POST /channels/:id/test` 的 `key_id` 用于指定凭据；测试模型必须在这把密钥的范围内。管理接口只回显掩码，不回显原密钥。
+- 旧 `channels.api_key_enc` 迁移到默认凭据，运行时只读 `channel_keys`。旧接口 `api_key` 可创建渠道或更新单密钥渠道，多密钥时必须明确指定目标。备份 v2 包含所有上游凭据的密文，兼容导入 v1。备份与 `RELAY_SECRET` 请分开保管。
+
+### 渠道 API Key 输入框与测试弹窗
+
 - **`autocomplete="new-password"`**：那是一个 `type=password` 的输入框，
   浏览器与密码管理器会把它当成「登录密码」并主动提供自动填充 ——
   在这台机器上存过管理台登录凭据的用户，打开这个表单会被填进一段无关的密码，
@@ -515,7 +534,10 @@ vs 一次带 offset 的全表扫描）。但界面上不处理的话，一屏几
   而不是表格自带的空态。筛选是**视图**，
   不是数据有没有来；这两件事必须分开。
 
-### 日志表的行密度（2026-10-11）
+### 日志表的行密度（2026-10-11；界面入口已移除）
+
+> 当前 `logColumnVisibility.ts` 仍保留密度持久化状态，但列设置弹层已于 2026-10-27
+> 移除，没有界面入口。以下为当时实现记录。
 
 一屏能看多少行是这张表最直接的取舍：行高 44px 时表体里是 13.4 行，39px 时
 15.2 行（1440 视口实测）。开关放在**列设置弹层**里（与列显隐同属「这张表怎么看」），
@@ -679,7 +701,10 @@ antd 的 `autoFocusButton` 默认是 `'ok'`（见 `es/modal/ConfirmDialog.js`）
 多页应用那样自动播报新页面，读屏用户停在原处只能自己按标题跳转去确认。
 只在**真的换了 path** 时写（首屏不播、query-only 变化不播）。
 
-### 渠道优先级支持键盘调整（2026-10-11）
+### 渠道优先级支持键盘调整（2026-10-11；渠道拖拽已移除）
+
+> 当前渠道自身不再维护优先级序号，键盘调序与拖拽手柄随分组功能一起移除；
+> 转发顺序由密钥的每模型候选渠道顺序决定。以下为当时实现记录。
 
 列表顺序就是故障转移顺序，而调整入口原来只有 SortableJS 的拖拽 ——
 纯键盘与读屏用户完全没有调整入口（WCAG 2.1.1）。现在拖拽手柄是 `<button>`
@@ -749,43 +774,23 @@ unshift 到最前面、静默破坏排序，第 1 页之外则只计数并提示
   断成两段才看得出慢在哪一段。秒值一律补齐两位小数（`8.70s`），
   不足 1 秒仍按毫秒显示（见 `UI-SPEC.md` 第 6 条）。
 
-### 默认模型映射（兜底）
+### 默认模型映射（已移除）
 
-每条渠道可单独开启，指定一个白名单里的模型。开启后，**白名单没精确命中的
-请求**一律改用这个模型发往上游；精确命中的仍按白名单走（精确优先，兜底候选
-永远排在最后）。这是为 Claude Code 这类自己挑模型名的客户端准备的：它发来的
-`claude-sonnet-4-6` / `claude-opus-4-7` 不在任何渠道白名单里，从前会得到
-耗时 1–3ms、token 全 0 的 502（模型名原样转发给上游，被上游当场拒绝）。
-开了兜底就不必每次回来改白名单。三件事要知道：
-
-- **日志里请求模型仍记客户端的原名**，上游模型记实际发往上游的名字，并带
-  「兜底」标记 —— 开启了兜底之后**模型名写错也不再报错**，这个标记是发现
-  「其实没命中」的唯一途径。兜底目标行配了「对外名 → 上游名」映射时，映射
-  照常生效（2026-09-21 修复：此前映射被忽略，上游收到它不认识的对外名，
-  复现兜底要消灭的那种 502）。
-- **费用按兜底目标的单价计算**（客户端的模型名在渠道里通常没配价）。
-- **响应里的模型名是上游回显的那个**（即兜底目标），不是客户端请求的名字 ——
-  这是**既有行为**，与兜底无关：任何配了「上游模型名」的渠道都这样（响应改写器
-  优先取上游响应体里的 model 字段，取不到才回落到请求名）。客户端拿到一个
-  与自己请求不同的模型名是预期内的。
-
-另：**密钥的 `allowed_models` 白名单不被兜底豁免**（配了限制就仍然 403，
-不会被兜底绕开）；兜底目标必须是该渠道白名单里**启用中**的条目 —— 保存时拦
-（目标行停用也拦，2026-09-21 起），分两步造出的半残（先配好、事后停用那一行）
-由失败提示点名、渠道列表的「兜底」胶囊不亮；**备份导入**带进来的半残配置会被
-剥离并写进导入报告。
+渠道只按启用中的模型白名单进行精确匹配；未命中的模型不会自动改写或转发到其它模型。
+历史数据库、备份和日志中的 `default_model` / `default_model_enabled` / `FallbackMapped`
+字段仅为兼容旧数据保留：新建、更新和备份导入会剥离旧配置键，运行时不会再生成兜底候选。
 
 ### 故障转移细节
 
-- 上游返回任何非 2xx 状态码都立即切到候选链的下一个渠道；客户端主动断开
+- 上游返回可重试状态时，在重试预算内切到下一把匹配的凭据或下一个渠道；客户端主动断开
   （手动结束推理）除外 —— 收件人已不在，换渠道重发没有意义，也不会把这种
   失败记到渠道头上。
 - 429 按 `Retry-After` 冷却（上游给了 `Retry-After` 或 503 时以它为准，封顶
-  8 秒）、401/403 冷却 30 秒；413/414/431（请求物理尺寸超限）第一个渠道就
+  8 秒）、401/403 冷却 30 秒；这些响应与其他 5xx 的退避仅作用于失败的凭据。413/414/431（请求物理尺寸超限）第一个渠道就
   短路返回，不再空试。
 - 一次转发中多个渠道报出相同的请求形状类 4xx（如都 400）时判定为请求级错误，
   不记渠道失败；渠道连续失败 3 次自动冷却 60 秒，成功一次即恢复。
-- 换渠道前若**下一个候选仍打在同一台上游**（两条渠道共用同一个 `base_url`），
+- 换候选前若**下一个候选仍打在同一台上游**（同渠道换密钥或不同渠道共用 `base_url`），
   先等 `RELAY_RETRY_SAME_UPSTREAM_DELAY`（默认 500ms，可设 0 关闭）——
   零间隔连打同一端点会被上游当成攻击，正是熔断的诱因；换到别的上游则不等，
   那不会给谁造成压力。
@@ -820,37 +825,13 @@ MCP 工具名以纯文本列在 system prompt 里。模型先调客户端侧的 
 （beta 整串透传）、`scripts/test-upstream-protocol.sh` 第 7 节（真机链路，
 判据取自 mock 上游记录的 `last_request` 原文）。
 
-### `/v1/models` 的思考档位声明（2026-10-21）
+### `/v1/models` 的内置思考档位能力
 
-每个模型条目带 `supported_efforts`（`off/auto/minimal/low/medium/high/xhigh/max`），
-回答的是「客户端对**这个模型**能安全发哪些思考档位」。两点决定性设计：
+`/v1/models` 返回的 `supported_efforts` 不再由管理台或备份中的用户输入决定。服务端读取随版本发布的 LiteLLM 目录条目 `supports_reasoning`，再按渠道协议映射成可表达档位；目录未标记支持推理的模型返回空数组。同名模型挂在多条渠道上时取并集，顺序由 `convert.NormalizeEfforts` 收成强度序。
 
-- **数据挂在白名单行上**（`channel_models.supported_efforts`，jsonb），不是另建
-  能力表：同一个模型名在不同渠道背后可能是不同上游（官网直连 vs 中转站），
-  「支持哪些档位」本来就该跟着渠道走 —— 与价格挂在这一行是同一条理由。
-- **空 = 没配，回落到按渠道协议推导**（`relay.SupportedEfforts` →
-  `convert.EffortsForProtocol`）。推导的依据是 `thinking_map.go` 里已有的**出站
-  映射**，不是另拍的一套：Anthropic / Gemini 八档全在（off→disabled、auto→adaptive，
-  其余按 effort 或 budget）；OpenAI Chat / Responses / custom 只列
-  `low/medium/high/xhigh/max` —— 实测 `off`/`auto` 发过去 400（见
-  `stripUnsupportedEffort`），`minimal` 只能向上收敛成 `low`，把它们写进声明
-  等于承诺一条会报错的路径。embeddings 没有思考概念，回 `[]`。
+`channel_models.supported_efforts` 与模型级代理字段仅为旧数据库/备份结构兼容保留，新建和更新渠道时不再接受、不参与运行时判断；模型出口始终使用渠道的 `proxy_id`。前端不提供单模型代理或档位编辑控件。
 
-同名模型挂在多条渠道上时取**并集**（`relay.MergeModelEfforts`）：请求最终只落在
-一条渠道上，只要有一条能表达这个档位，它就有意义。顺序由
-`convert.NormalizeEfforts` 收成强度序，不按渠道遍历顺序。
-
-写路径：后台白名单编辑器的「档位」一列（多选，`components/efforts.ts`），
-经 `whitelistItem.supported_efforts` 提交；`normalizeWhitelist` 归一后落库，
-空数组与没传都归一成 NULL。单条绑定接口（`bindChannelModel`）用指针区分
-「这次不动它」与「显式清空」，避免空载荷把已配的档位抹掉。备份导入同样过归一。
-
-两边的一致性由 `scripts/check-contracts.mjs` 的「档位词表前后端一致」静态比对
-兜住（前端 `EFFORT_LEVELS` 与后端 `convert.AllEfforts` 必须逐项相同：前端词表
-在 `relay/convert` 包里，tygo 只生成 `internal/model`，没法自然共享）。
-回归：`convert/thinking_map_test.go`、`relay/thinking_test.go`、
-`api/model_efforts_test.go`（后者的 `/v1/models` 用例连库，钉住「空能力回 []
-而不是 null」与停用行/渠道的过滤）。
+前端档位词表与后端转换词表仍由 `scripts/check-contracts.mjs` 做静态一致性检查。回归：`convert/thinking_map_test.go`、`relay/thinking_test.go`、`api/model_efforts_test.go`（PG 集成测试验证 `/v1/models` 的 JSON 形状与停用行/渠道过滤）。
 
 ### 定价从「渠道 × 模型」改成模型级（2026-10-27）
 
@@ -860,110 +841,27 @@ MCP 工具名以纯文本列在 system prompt 里。模型先调客户端侧的 
 
 **现在的分工：**
 
-| 概念 | 归属 | 表 |
+| 概念 | 归属 | 来源 |
 |---|---|---|
-| 单价（美元/人民币各：token 四档 + 图像每张 + 音频每秒 + TTS 每字符） | 模型 | `model_prices`（`ModelPrice`） |
+| USD 单价（token 四档 + 图像每张 + 音频每秒 + TTS 每字符） | 内置目录 | `pricing/catalog_data/litellm_prices.json` |
 | 倍率 / 时段规则 | 渠道 × 模型 | `channel_models`（`Multiplier` / `PeakRules`） |
-| 记账币种 | 渠道 | `channels.Currency` |
+| 记账币种 | 全局固定 | `USD` |
 
-**取价链路**（`pricing.Engine.Resolve`）：白名单行存在且启用 → 按模型名查
-`model_prices` → 按**渠道币种**选美元或人民币那一档 → 乘白名单行的倍率。
+**取价链路**（`pricing.Engine.Resolve`）：白名单行存在且启用 → 以内置 LiteLLM
+目录按精确名或同族日期名匹配 → 乘白名单行倍率。无法可信匹配时显式未定价，
+不模糊猜价，也不静默记成其他模型的价格。`model_prices` 与 `channels.Currency`
+仅为旧数据库、备份和历史日志兼容保留，不再参与实时计价。
 
-**为什么两档互不换算**：换算需要汇率，而汇率会变。把它写进记账路径等于给
-历史账目埋一颗会漂移的雷 —— 同一个模型去年和今年的同一笔调用会算出不同金额，
-事后核对时无法解释。两档各自独立录入，用户按自己的实际成本填。
+价格目录随版本发布，没有独立定价页面、运行时刷新或手工改价入口。历史日志的
+`pricing_snapshot` / `cost_currency` 保持原快照，不因目录升级回算漂移。
+新请求命中启用的模型行时保存 `priced`：未找到可信价格为 `false`，与倍率无关。
+日志界面只在 `priced === false` 时标「未定价」，不能根据金额为零推断（例如缓存命中）。
 
-**迁移**（`store.migratePricesToModelLevel`，幂等标记 `model_prices_migration_v1`）：
-
-- 老数据的价格数字是「跟着所属渠道币种」的 → 按渠道币种写进新表对应档；
-- 同一模型在多个渠道有不同价格时**取各字段最大值**（站主拍板）：宁可高估成本
-  也不让账单看上去比实际便宜；合并后可在新菜单里改回准确值；
-- 搬完删旧列（`DROP COLUMN IF EXISTS`）：留着就是两个真相，而读路径已不看它们；
-- 四档全 0 的渠道不参与合并（不构成「有价」）。
-
-**踩过的坑（都有回归测试）**：
-
-1. `Select("id, currency")` 装进 `struct{ ChannelID uint }` —— GORM 按
-   `channel_id` 查列，拿到零值，所有渠道落到 `currencyOf[0]`，币种键变空串。
-   表现是界面「渠道币种」提示全错且不报错。修法：`Select("id AS channel_id, …")`。
-   测试：`TestChannelCurrencyMappingByAlias`（PG 集成）。
-2. **列名是 `usd_input_per1_m`，不是 `usd_input_per_1_m`**（GORM 由
-   `USDInputPer1M` 推导：数字 1 跟着 per，下划线加在末尾 M 之前；json 名却是
-   `usd_input_per_1m`，两者不同）。写错的后果是原生 SQL 报「列不存在」，
-   表现为保存接口 500 或「返回 200、库里没变」。
-   同一个坑**踩了两次**：先是管理接口手写 upsert 写错；后来把 5 处重复 SQL
-   收敛成一个函数时，在新函数里又手抄了一遍错的。
-   最终修法：SQL 里的列名不再写字面量，全部引用 `columns.go` 的常量
-   （`ColPriceUSDInputPer1M` 等），列名只有一处定义。
-   测试：`TestModelPriceUpsertColumnsMatchEntity`（校验 SQL 列名 ⊆ 实体列名 +
-   八个价格列不漏 + 列清单不重复 + 占位符数与参数数相等；已做变异验证：
-   把常量改回错误拼写会立刻报错）。
-3. `uniqueIndex` 标签必须配合 `index:` 才填 `Field.UniqueIndex`；
-   用 `gorm:"unique"` 时看的是 `Field.Unique`。两者都满足 `ON CONFLICT (model_name)`。
-4. `migrateLegacySchema` 每次启动都跑，而删旧列的迁移只在第一次（幂等标记）。
-   无条件的 `ADD COLUMN IF NOT EXISTS input_per1_m …` 会让**第二次启动**把刚删掉
-   的价格列原样加回来（实测：表里多出四个恒为 0 的列）。修法：只在
-   `model_prices` 表还不存在时才补这四列。
-5. `TestMigrateFreshDatabase` 的 `DROP TABLE` 清单里必须包含 `model_prices`，
-   否则残留的新表 + 迁移标记会让「全新库」前提不成立 ——
-   整套测试跑时失败、单独跑时通过。
-6. **PG 集成测试的 DSN 必须指向专用库**（`llm_relay_test`），不能指向开发库：
-   `store` 的迁移测试会 DROP 表、`Migrate()` 会删列，打在开发库上会清掉真实数据
-   （本次审查中真的发生了，见 `store_test.go:5` 的说明）。
-
-**界面**：「模型定价」菜单（`views/ModelPricingView.vue`，判据在
-`components/modelPricing.ts`）：已定价的行 + 白名单里未定价的模型一起列出
-（后者灰着标「未定价」—— 藏起来的话用户会以为所有模型都定好价了，而那是
-账单出错时最误导人的画面），并提示「有 X 个模型还没定价」。渠道页的定价入口
-收窄成 `ChannelRateEditor`（只剩倍率与时段规则），原来的 740 行
-`ModelPricingEditor` 随之删除。
-
-### 参考价库与非 token 计价维度（2026-11 P1）
-
-对齐 LiteLLM 的第一步：把它持续维护的官方价格表（`model_prices_and_context_window.json`，
-4000+ 条）接进来当**建议价源**，并给 `model_prices` 补了三个非 token 维度
-（图像每张 / 音频每秒 / TTS 每字符），为图像与音频端点（P2）的计费铺路。
-
-**「建议价源」与「自动同步」的分界线**（这是本次最重要的取舍）：
-
-- 填充发生在**前端编辑表单里**：搜索弹窗选中候选 → 只回填美元档 → 用户
-  点「保存」才走既有的 PUT upsert 落库。后端没有任何「参考价直接写账本」
-  的路径 —— 与 main.go 定价段注释里「宁可让人自己填，也不要有会漂移的
-  假数据」是同一条哲学，只是把「手填」升级成「填之前有个像样的参考」。
-- 人民币档**永不回填**：参考价是美元口径，换算需要汇率，而汇率不该出现在
-  这条链路上（与「两档互不换算」同一理由）。
-- 已填过的档不被抹掉：`fillFormFromCatalog` 只产出有值的档（0/缺失不产出）。
-- 漏配价照旧记 0 并点名，不做自动兜底。
-
-**数据链路**（两个来源、一段解析）：
-
-- 编译期内嵌 `pricing/catalog_data/litellm_prices.json`（**上游原文件**，
-  `go:embed`；`make update-prices` / `scripts/update-price-catalog.py` 更新）。
-  embed 原文件而不是裁剪版：可溯源（与上游逐字节一致）、解析失败能明确
-  归因到上游，代价是二进制 +3.2MB。
-- 运行期 `POST /admin/model-prices/catalog/refresh`：走 `update.Service.FetchFile`
-  （与版本更新同一份代理优先级 + 主机白名单 + 公网 IP 校验，为此白名单加了
-  `raw.githubusercontent.com`）→ `ParseLiteLLMRaw` 裁剪 → 存 `settings` 表
-  （key=`price_catalog_v1`）。查找优先级 DB 副本 > 内嵌；副本坏了回落内嵌
-  并在 status 里报 `broken`，界面提醒重建。
-- **裁剪与换算只在 Go 一处**（`pricing.ParseLiteLLMRaw`）：Python 脚本只抓
-  原文件。两个来源共用一段裁剪逻辑，否则两边迟早漂移。
-
-**归一化匹配**（`NormalizeModelName`）：小写 → 剥**目录里出现过的**供应商
-前缀（`openai/gpt-4o` 的 openai 剥，未知前缀不剥 —— 剥了会把不同目录项混进
-同一个桶）→ 剥日期后缀（`-2024-08-06` / `-20241022` 两种写法）。`MatchBest`
-三级：精确 → 归一化相等 → 同族取字典序最大（日期后缀是唯一让字典序与
-新旧同向的特征）。无命中就如实说没有，硬凑会让一键填充填上不相干的价格。
-
-**非 token 维度的单位**（易混点）：token 四档是「每百万」，三个新维度是
-**每单位**（每张 / 每秒 / 每字符）—— 参考价库的原始口径就是单价
-（whisper 0.0001 美元/秒），照单全收不自创「每百万秒」这种没人能换算的口径。
-`PriceSet.IsZero` 因此扩成「七档全 0 才算没配价」：只配图像价的模型必须是
-「有价」，否则 Resolve 会把它当漏配、图像账全部记 0（有测试钉住）。
-
-**跑参考价相关的 PG 集成测试**：`TestDimensionPriceRoundtripAndResolve`、
-`TestCatalogStorePersistsInSettings`（`LLMRELAY_TEST_DSN` 门控，Windows 侧
-自动跳过）。纯函数测试（裁剪/折算/匹配/搜索）不依赖库，随时可跑。
+**目录与单位**：`scripts/update-price-catalog.py` 维护原始快照，Go 的 `pricing.ParseLiteLLMRaw`
+负责裁剪和换算。token 四档按百万计，图像、音频与语音合成分别按张、秒、字符计。
+`NormalizeModelName` 仅剥离已知供应商前缀和日期后缀，计价不做模糊搜索。
+设置 `LLMRELAY_TEST_DSN` 运行 `TestPricingIgnoresLegacyPricesAndCurrency`、
+`TestLegacyDimensionPriceDoesNotOverrideBuiltin` 与直通端点集成测试。
 
 ### 直通端点：图像与音频（2026-11 P2）
 
@@ -1068,32 +966,6 @@ api_keys.cache_enabled** —— AutoMigrate 给已有数据的表加 NOT NULL �
 **验证**：`api/cache_integration_test.go` 五条真库用例（命中重放/密钥开关/
 no-cache/流式重放/跨协议）+ `relay/cache` 包的 LRU/TTL/并发单测。
 状态与清空在「系统设置 → 概览 → 响应缓存」；密钥开关在「密钥管理」表单。
-
-#### 参考价库更新的镜像回退（2026-11-04 事故修复）
-
-「更新参考价库」在国内部署实测失败：直连 `raw.githubusercontent.com` 被
-connection reset，**走本机代理也被 reset**（代理出口同样被墙打）——这与
-release 资产不同，后者走 `objects.githubusercontent.com` CDN 没有这个问题，
-所以版本更新从来不需要镜像，裸文件需要。
-
-修法是镜像回退链（`update.FetchRawWithMirrors`）：主地址失败后逐个尝试
-`rawMirrorPrefixes` 里的加速前缀（前缀 + 原样 URL 的拼接型镜像）。
-三条边界：
-
-1. **镜像名单硬编码在 update 包**（`gh-proxy.com` 唯一成员，2026-11-04
-   实测返回完整 4526 条；`mirror.ghproxy.com` 实测不可用未进名单），
-   不能由配置注入 —— 一个可配置的「从任意主机下载」等于没有白名单。
-   gh-proxy.com 同时进了下载主机白名单（`allowedRawMirrorHost`），候选
-   URL 仍走完整校验链（https + 主机白名单 + 公网 IP + 手动跳转）。
-2. **内容正确性不靠镜像自觉**：半截响应/改写响应活不过 `ParseLiteLLMRaw`
-   的解析关，解析失败原样报错、绝不进账本。传输完整性由「解析成功才算数」
-   兜底（没有 sha256 可对——裸文件没有官方校验和）。
-3. **ctx 取消不换下一个候选**：管理台 90 秒超时或用户关页面后，重试任何
-   候选都是白费。
-
-实际生效的 URL 记进 settings 的 source，管理台能看出这份目录从哪条路拿的。
-测试：`update/mirror_fallback_test.go` 三条（回退顺序/白名单拒绝任意主机/
-取消不重试）。
 
 ### 管理台双认证（2026-10-27：TOTP 2FA 与密钥二选一）
 
@@ -1252,10 +1124,10 @@ unixgram）。**真正的交接只能在 Linux + systemd 上验**（开发机是
 登录后的真实 `getComputedStyle` 得到，而非目测。详见 `UI-SPEC.md`。
 
 核心规格：主色 `#c87864`、底色 `#f8f5ee`、卡片圆角 8px + `0 0 8px rgba(0,0,0,.1)`
-阴影、侧边栏 224px、菜单项 32px 胶囊、栅格 gap 8px、衬线字体族。
+阴影、侧边栏 192px（≤640 移动端抽屉 224px）、菜单项 32px 胶囊、栅格 gap 8px、衬线字体族。
 
-布局是**应用外壳**：高度锁在视口里、只有内容区滚，品牌在侧栏；主题切换在看板页
-工具栏右上角（2026-09-26 从侧栏底部迁来，灯泡形态不变）（参考站那条 64px 顶栏
+布局是**应用外壳**：高度锁在视口里、只有内容区滚，品牌在侧栏；主题选择入口在看板页
+工具栏右上角（紧凑形态 `ThemePicker`，系统设置页有完整形态）（参考站那条 64px 顶栏
 装的是公告条与顶部导航，我们这边只剩品牌一个元素，留着就是一行空白，所以去掉
 了 —— 参考站自身的尺寸仍记录在 `UI-SPEC.md`）。
 
@@ -1313,21 +1185,27 @@ CSS 在 `/assets/` 下，相对路径取不到图），以及 antd 会给 `.ant-
 **Harding 是商业授权字体**（参考站自托管的那份），本项目内部自用不受影响，
 但对外分发前需要自行确认授权范围。
 
-### 主题系统
+### 主题系统（当前两套 + 自动）
 
-2026-09-30 起界面有 **12 套内置配色**（浅色 4 / 深色 8），入口是**数据看板工具栏
-右上角那枚按钮**（点开是一个主题网格弹层）与**系统设置页的「界面主题」面板**
-（同一个选择器组件，两种尺寸）。原来的「深色质感档位」（`data-darkstyle`）已取消，
-「深空纯黑」升格成一套普通主题；老键在 store 里做一次性迁移。
+**当前代码**（以 `frontend/src/utils/themes.ts`、`stores/theme.ts`、
+`components/ThemePicker.vue` 为准）只注册两套内置主题：
+`light`（暖白）与 `dark`（深灰），另有 `auto`（跟随系统深浅色）模式。
+入口是**数据看板工具栏右上角那枚按钮**与**系统设置页的「界面主题」面板**；
+同一个 `ThemePicker` 组件提供紧凑/完整两种形态，三档分段胶囊为
+「跟随系统 / 暖白 / 深灰」。`stores/theme.ts` 写到 `<html data-theme>`、`data-tone`
+与 `meta[name="theme-color"]`，偏好持久化在 `llm-relay-theme-mode` / `llm-relay-theme`。
 
-一条轴：`<html data-theme="<主题 id>">` 就是全部状态。`styles/theme.css` 里
-`:root` 是 `light` 主题本尊，其余 11 套各是一个 `:root[data-theme='<id>']` 块，
-**每块把随底色而变的令牌写全**（清单见 `frontend/scripts/lib/theme-css.mjs` 的
-`REQUIRED_TOKENS`）—— 不许靠继承：漏一个令牌会静默继承浅色主题的值，
-不报错、不失败，只是某个字在某套主题下发虚。哪些 id 存在由
-`src/utils/themes.ts` 的注册表说了算。
+> 历史：2026-09-30 曾扩展到 12 套演示配色（下列旧表与旧计数仅留档）；后续代码已
+> 收敛回两套。当前 `theme.css` 只保留 `:root`（light）与 `:root[data-theme='dark']`。
 
-配色来源（都是 MIT 许可，偏差逐条记在各自主题块的注释里）：
+一条轴：`<html data-theme="<主题 id>">` 就是当前主题状态，另挂 `data-tone`
+供客户端图标的彩色/单色分支使用。当前 `styles/theme.css` 里 `:root` 是 `light`
+本尊，`dark` 是唯一的 `:root[data-theme='dark']` 块；新增主题时仍须按
+`frontend/scripts/lib/theme-css.mjs` 的 `REQUIRED_TOKENS` 把令牌写全，
+具体 id 由 `src/utils/themes.ts` 的注册表决定。
+
+历史 12 套时期的配色来源（当前注册表未包含 `nord` / `dracula` / `latte` 等，仅留档；
+偏差逐条记在旧记录/注释里）：
 
 | 主题 id | 上游 | 主题 id | 上游 |
 |---|---|---|---|
@@ -1349,13 +1227,13 @@ Solarized Dark 的 base0 只有 4.32:1、Dracula 的正红在深色卡片上只�
 - `frontend/scripts/check-contracts.mjs` 的「主题契约」一节：注册表 / CSS 块 /
   `index.html` 预涂清单 / 预览色样 / 光标资源 / antd 令牌映射六处一致性，
   外加一条漂移守卫 —— **组件里不许出现 `[data-theme=…]` 选择器**
-  （多主题下那种分支要么漏 10 套主题，要么每加一套都要回来改）；
+  （曾多主题时那种分支要么漏掉若干主题，要么每加一套都要回来改）；
 - `scripts/verify-themes.mjs`：真浏览器逐套确认「声明有没有真的作用到页面上」
   （属性、页面底色、浏览器外壳色、刷新保持、弹层点击、控制台无异常）。
 
 antd 的令牌（主色、语义色、背景、边框、文字灰阶）**不再在 `App.vue` 里手抄**：
 `src/utils/antdTheme.ts` 维护「antd token → CSS 变量」的映射，运行时从计算样式读取。
-12 套主题 × 13 个值手抄就是 156 份会各自漂移的副本，而漂移的表现是
+当前两套主题 × 13 个值仍应走映射而非手抄（此前 12 套时是 156 份副本），漂移的表现是
 「按钮颜色和卡片不是同一套主题」，不报错、不失败。
 
 **新增一套主题的步骤**（缺一步 `npm run check` 就会报出来）：
@@ -1371,18 +1249,17 @@ antd 的令牌（主色、语义色、背景、边框、文字灰阶）**不再�
 
 ### 自定义光标
 
-鼠标光标是本项目自己的品牌元素（参考站没有）：默认箭头与交互手型**每个主题
-各有一套**，22 份图形在 `frontend/public/cursor-{arrow,hand}-<主题 id>.svg`。
-两族的**形状**不同（浅色是长而窄的锐角轮廓、深色是短而阔的圆角轮廓），
-颜色取自各主题「主色实心块」的那一对变量（填充 = 块底色、描边 = 压在上面的文字色）。
+鼠标光标是本项目自己的品牌元素（参考站没有）：默认箭头与交互手型各一套。
+**当前主题注册表只有 `light` / `dark`，`theme.css` 只引用
+`frontend/public/cursor-arrow-light.svg` / `cursor-hand-light.svg` /
+`cursor-arrow-dark.svg` / `cursor-hand-dark.svg` 四份。** 两族的**形状**不同
+（浅色是长而窄的锐角轮廓、深色是短而阔的圆角轮廓），颜色取自各主题
+「主色实心块」的那一对变量（填充 = 块底色、描边 = 压在上面的文字色）。
 
-只有 `light` / `dark` 那四份是手写的（它们就是形状模板，正文里记着尺寸实测）；
-其余 18 份由 `frontend/scripts/gen-theme-cursors.mjs --write`（`npm run gen:cursors`）
-从对应族的模板重着色生成 —— 光标是当图片加载的、没有 CSS 级联，SVG 里写不了
-`var()`，颜色只能是字面量，11 套主题手抄一份必然漂，而且漂了没有任何报错。
-`--check` 模式与 `check-contracts.mjs` 会逐字节比对，所以「改了主题主色、
-忘了重新生成光标」会当场变红。`oled` 复用 `dark` 的两个文件
-（实心块那一对相同，注册表里用 `cursorSource` 显式声明）。
+历史：`public/` 下仍留有 12 套时期的其余主题光标文件，也保留了
+`gen-theme-cursors.mjs` / `npm run gen:cursors`；但当前注册表未引用它们。
+`--check` 模式与 `check-contracts.mjs` 仍会核对已注册主题的光标资源，
+所以「改了主题主色、忘了重新生成光标」会当场变红。
 
 所有主题的热区坐标（箭头 `2 2`、手型 `9 2`）必须逐字相同，否则切主题时点击
 落点会跳。输入框 I 型、拖拽、禁用、帮助四类保留系统光标。
@@ -1423,7 +1300,7 @@ ETag/Last-Modified，缓存只能靠 URL 判断），以及 `npm run check` 里�
 | `test-egress-proxy.sh` | **请求确实经代理出网**（假域名 + 代理改写证明） |
 | `test-live.sh` | WebSocket 握手、统计快照、新请求的日志推送 |
 | `test-cost.sh` | 计费口径：缓存读写、推理 Token、子集型与并列型缓存 |
-| `test-default-model.sh` | **默认模型映射**：兜底改写、精确优先、密钥白名单不豁免、日志标记与计费口径 |
+| `test-default-model.sh` | 默认模型映射已移除；历史兼容字段不会生成兜底路由 |
 | `test-thinking-map.sh` | **思考强度跨协议落地**：mock 上游断言 Anthropic 收到 `output_config.effort`、Gemini 收到 `thinkingBudget`、OpenAI 兼容上游收到原生档位（跨协议归一出的 off/auto 被剔除），以及 anthropic→anthropic 的无损往返 |
 | `test-legacy-column-add.sh` | 老库缺列时自动补列并恢复可用（会短暂重启应用） |
 | `test-backup.sh` | 备份导出/导入、明文泄漏检查 |
@@ -1517,11 +1394,11 @@ sc.exe start llm-relay-e2e
 node scripts/audit-cursors.mjs http://127.0.0.1:5173   # 开发态
 node scripts/audit-cursors.mjs                          # 默认打 127.0.0.1:8888
 node scripts/audit-cursors.mjs http://127.0.0.1:8888 light        # 只审浅色
-node scripts/audit-cursors.mjs http://127.0.0.1:8888 all          # 全部 12 套（慢）
-node scripts/audit-cursors.mjs http://127.0.0.1:8888 solarized-dark   # 点名一套
+node scripts/audit-cursors.mjs http://127.0.0.1:8888 all          # 全部已注册主题（当前 2 套）
+node scripts/audit-cursors.mjs http://127.0.0.1:8888 dark         # 点名一套
 ```
 
-默认跑两套默认主题（浅色 / 深色），`all` 跑全部 12 套。每个用例靠预置
+默认跑两套默认主题（浅色 / 深色），`all` 跑全部已注册主题（当前 2 套）。每个用例靠预置
 `localStorage` 里的 `llm-relay-theme` 切主题，导航前注入，所以首屏那批元素也在
 审计范围内。**页面上出现任何「不是本主题那一套」的文件名都判失败**，单独归为
 「串主题」一类打印 —— 只检查「是不是自定义光标」的话，某个主题漏配光标令牌时
@@ -1540,8 +1417,8 @@ node scripts/audit-cursors.mjs http://127.0.0.1:8888 solarized-dark   # 点名�
 选择器写错、属性拼错、打包没带上，表现都只是页面退回默认配色，不报错。
 
 ```bash
-node scripts/verify-themes.mjs                    # 默认 127.0.0.1:8888，逐套跑 12 套
-node scripts/verify-themes.mjs http://127.0.0.1:5173 nord   # 只验一套（调试用）
+node scripts/verify-themes.mjs                    # 默认 127.0.0.1:8888，逐套跑已注册主题（当前 2 套）
+node scripts/verify-themes.mjs http://127.0.0.1:5173 dark   # 只验一套（调试用）
 ```
 
 逐套断言四件事：`data-theme` 属性与 `localStorage` 一致、页面底色（计算样式）
@@ -1633,7 +1510,7 @@ bash scripts/verify-release-artifacts.sh    # 产物命名契约（**本机需�
                                             # install.sh 要用到的文件都在归档里。
                                             # 这个契约跨 Go 模板 / YAML / shell 三处，读配置看不出
                                             # 对错 —— 一旦漂了，第一次发布时所有平台的下载都会 404
-node .shots/verify-focus-ring.mjs           # 键盘焦点环：Tab 走查 6 个路由，断言全部落点
+node .shots/verify-focus-ring.mjs           # 键盘焦点环：Tab 走查六个管理页路由，断言全部落点
                                             # 只有一套环、没有一个是看不见的（画在 0×0 或
                                             # opacity:0 的元素上就算看不见），且环色对 halo
                                             # 与页面底色的对比度都 ≥ 3:1（WCAG 1.4.11）
@@ -1645,7 +1522,7 @@ node .shots/verify-live-insert.mjs           # 实时插行：鼠标停在表体
 # node .shots/verify-log-sort.mjs          # 已失效（2026-10-27 排序功能移除）：
                                             # 脚本验的三列排序与 aria-sort 已不存在，
                                             # 跑它会全部失败。要恢复排序需连这个脚本一起恢复
-node .shots/verify-page-title.mjs           # 页面标题：五个管理页各是「页面名 · LLM Relay」
+node .shots/verify-page-title.mjs           # 页面标题：六个管理页各是「页面名 · 我的LLM信息」
                                             # 且互不相同、页面名在站点名前（标签栏从右往左
                                             # 截断）、站内跳转后跟着变。鉴权开启的部署会先
                                             # 用 RELAY_ADMIN_KEY 换会话再走查

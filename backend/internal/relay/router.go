@@ -16,9 +16,14 @@ import (
 
 // Candidate 是一个可用于本次请求的渠道。
 type Candidate struct {
-	Channel     model.Channel
-	Binding     model.ChannelModel
-	APIKeyPlain string
+	Channel        model.Channel
+	Binding        model.ChannelModel
+	ChannelKeyID   uint
+	ChannelKeyName string
+	// ChannelKeyProtocol 是该凭据自己声明的出站协议；空串表示跟随渠道协议。
+	// 真正转发与日志一律走 UpstreamProtocol()，不能在别处直接读 Channel.Protocol。
+	ChannelKeyProtocol string
+	APIKeyPlain        string
 	// Available 表示当前时刻是否在渠道的可用时段内。
 	Available bool
 	// Saturated 表示该渠道的在途请求已达自身上限。它只是被排到后面，
@@ -36,13 +41,14 @@ type Candidate struct {
 	keyOrder int
 }
 
-// EgressProxyID 返回这次请求该走哪个代理：模型条目上的设置优先于渠道级，
-// 都是 0 表示直连。
-func (c Candidate) EgressProxyID() uint {
-	if c.Binding.ProxyID != 0 {
-		return c.Binding.ProxyID
-	}
-	return c.Channel.ProxyID
+// EgressProxyID 统一使用渠道级代理；模型条目不再单独指定代理。
+func (c Candidate) EgressProxyID() uint { return c.Channel.ProxyID }
+
+// UpstreamProtocol 返回这把凭据实际出站使用的协议：凭据级协议非空时覆盖
+// 渠道协议，空串跟随渠道。转换、鉴权头、响应转换与日志口径统一走这里
+// （判据只有 model.EffectiveChannelProtocol 一处）。
+func (c Candidate) UpstreamProtocol() string {
+	return model.EffectiveChannelProtocol(c.Channel.Protocol, c.ChannelKeyProtocol)
 }
 
 // Router 负责按密钥的模型渠道路由挑选候选渠道，并给出故障转移顺序。
@@ -78,12 +84,13 @@ type CandidateQuery struct {
 	// 空表示不按密钥限制（探测、部分测试路径）——候选取全部能跑这个模型的渠道。
 	// 非空时只在列表内的渠道中选，且排序以列表顺序为第一优先（见 sortCandidates）。
 	AllowedChannels []uint
-	// RequireProtocols 限定候选渠道的出站协议（图像/音频等直通端点用）：
-	// 这些端点不做协议转换，Anthropic / Gemini 协议渠道根本无法受理 ——
-	// 在 SQL 粗筛层就排除，而不是靠转发层失败。
+	// RequireProtocols 限定候选凭据**实际出站协议**（凭据级协议非空时覆盖渠道
+	// 协议，空串跟随渠道；图像/音频等直通端点用）：这些端点不做协议转换，
+	// Anthropic / Gemini 协议凭据根本无法受理 —— 在 SQL 粗筛层就排除，
+	// 而不是靠转发层失败。
 	// 空表示不限制（对话端点的行为不变）。
 	RequireProtocols []string
-	// Exclude 里的渠道 ID 会被跳过，用于重试时避免再次命中同一渠道
+	// Exclude 指定已试过的渠道凭据 ID；同一渠道的其他凭据仍可接管。
 	Exclude []uint
 }
 
@@ -93,114 +100,55 @@ type candidateRow struct {
 	PublicName   string
 	UpstreamName string
 	BindingID    uint
-	// BindingProxyID 是该模型条目自己的代理（0 = 跟随渠道）
-	BindingProxyID uint
-	// DefaultModel 是渠道配置的默认模型名（用 COALESCE 取，没配则为空串）。
-	// 两轮查询都会带上它，但它**不能**用来判断这一行从哪一轮来 ——
-	// 见 buildCandidates 的 fromFallbackQuery。
-	DefaultModel string
-	// fromFallbackQuery 标记这一行由兜底查询取回。
-	//
-	// 必须显式带上，不能靠「public_name == default_model」去猜：精确查询
-	// 也带着 default_model 列，当客户端请求的模型名恰好就是渠道的默认模型名时，
-	// 猜法会把一次精确命中误判成兜底 —— 日志标错、候选还被排到末尾。
-	fromFallbackQuery bool
+	KeyID        uint
+	KeyName      string
+	KeyAPIKeyEnc string
+	// KeyProtocol 是凭据自己声明的出站协议（空串跟随渠道）。
+	KeyProtocol string
 }
 
-// Candidates 返回按密钥路由顺序排好序的候选渠道。
-//
-// 候选有两个来源，合并后兜底段永远排在后面：
-//  1. 精确命中 —— 渠道白名单里写了客户端请求的这个对外名；
-//  2. 兜底 —— 渠道开了「默认模型映射」，于是用它的默认模型接单。
-//
-// 有了兜底，客户端换模型名就不必回来改配置；代价是**拼错模型名不再报错**
-// （会被兜底悄悄接走），只能靠日志里的「兜底」标记让人发现。
+// Candidates 只按对外模型名精确匹配。每把启用且覆盖该模型的凭据是一个独立候选。
 func (r *Router) Candidates(ctx context.Context, q CandidateQuery) ([]Candidate, error) {
-	exactRows, err := r.queryCandidates(ctx, q, false)
+	rows, err := r.queryCandidates(ctx, q)
 	if err != nil {
 		return nil, err
 	}
-	// 没有模型名就没有「兜底」可言 —— 请求体缺 model 字段在上层已被拦下
-	// （见 relay_handler），这里只是不让空名去匹配出一堆渠道。
-	var fallbackRows []candidateRow
-	if q.PublicModel != "" {
-		fallbackRows, err = r.queryCandidates(ctx, q, true)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	now := time.Now()
-	exact := r.buildCandidates(exactRows, q, now, false)
-	fallback := r.buildCandidates(fallbackRows, q, now, true)
-	cands := mergeCandidates(exact, fallback)
+	cands := r.buildCandidates(rows, q, time.Now())
 	sortCandidates(cands, q.AllowedChannels)
 	return cands, nil
 }
 
-// queryCandidates 取一轮候选行。fallback 为真时查「开了默认模型映射的渠道」，
-// 否则查「白名单里写了这个模型名的渠道」。
-//
-// 两轮的渠道侧条件（启用、排序、密钥路由）完全一致，共用一份构造逻辑 ——
-// 分开写迟早会漂移，而漂移的表现是兜底候选绕过了「渠道已停用」这类本该拦住的限制。
-func (r *Router) queryCandidates(ctx context.Context, q CandidateQuery, fallback bool) ([]candidateRow, error) {
+func (r *Router) queryCandidates(ctx context.Context, q CandidateQuery) ([]candidateRow, error) {
 	var rows []candidateRow
 	query := r.db.WithContext(ctx).
 		Table("channels").
-		Select("channels.*, channel_models.public_name AS public_name, channel_models.upstream_name AS upstream_name, channel_models.id AS binding_id, channel_models.proxy_id AS binding_proxy_id, COALESCE(channels.extra_config->>'default_model', '') AS default_model").
+		Select("channels.*, channel_models.public_name AS public_name, channel_models.upstream_name AS upstream_name, channel_models.id AS binding_id, channel_keys.id AS key_id, channel_keys.name AS key_name, channel_keys.api_key_enc AS key_api_key_enc, channel_keys.protocol AS key_protocol").
 		Joins("JOIN channel_models ON channel_models.channel_id = channels.id AND channel_models.enabled = true").
-		Where("channels.enabled = true").
-		Order("channels.id ASC")
-
-	if fallback {
-		// 兜底的判定 = 「白名单里正好有渠道配置的那个默认模型名」。
-		//
-		// 用一个 JOIN 而不是 EXISTS 子查询：JOIN 顺手把默认模型那一行的
-		// id 与 proxy_id 取回来，候选的 Binding 直接用它 —— 计费按这条
-		// 白名单行定价、代理也跟随它自己的设置，与精确路径同一套语义。
-		//
-		// 这个 JOIN 同时完成了「指定的模型这条渠道真的能跑」的校验：
-		// 默认模型不在白名单里（或那条被停用）的渠道不会成为兜底候选，
-		// 请求不会带着上游不认识的名字发出去。**由此「开关开着但模型名
-		// 没填」也自然不命中**（空串匹配不到任何白名单行）。
-		//
-		// SQL 只做粗筛（键存不存在），开关是否真的开着由 Go 侧的
-		// ChannelDefaultModel 判定 —— 判据只有一处，避免「前端写 true、
-		// 后端读 bool、SQL 读字符串」三处漂移。
-		query = query.
-			Where("jsonb_exists(channels.extra_config, 'default_model')").
-			Where("channel_models.public_name = channels.extra_config->>'default_model'")
-	} else {
-		query = query.Where("channel_models.public_name = ?", q.PublicModel)
-	}
+		Joins(model.ChannelKeyJoin).
+		Where("channels.enabled = true AND channel_models.public_name = ?", q.PublicModel).
+		Order("channels.id ASC, channel_keys.priority ASC, channel_keys.id ASC")
 
 	// 密钥路由：只在该密钥为这个模型指定的渠道中选。
 	// 空切片与 nil 都表示不限制 —— 不带密钥上下文的调用方不该被影响。
 	if len(q.AllowedChannels) > 0 {
 		query = query.Where("channels.id IN ?", q.AllowedChannels)
 	}
-	// 直通端点的协议限定（见 RequireProtocols 注释）。放进 SQL 而不是
-	// buildCandidates 的内存过滤：这属于「渠道根本不能受理」的硬条件，
-	// 与启用状态同级 —— 粗筛掉的渠道不进 candidateRow，也不会出现在
-	// 「无可用渠道」的可用性统计里迷惑人。
+	// 直通端点的协议限定（见 RequireProtocols 注释）。判据是**凭据实际出站
+	// 协议**（凭据协议为空时跟随渠道协议，见 model.ChannelKeyProtocolSQL），
+	// 不是只按 channels.protocol —— 同渠道里一把凭据改成 OpenAI 协议时，
+	// 它也应当能承接直通请求。放进 SQL 而不是 buildCandidates 的内存过滤：
+	// 这属于「凭据根本不能受理」的硬条件，与启用状态同级 —— 粗筛掉的凭据
+	// 不进 candidateRow，也不会出现在「无可用渠道」的可用性统计里迷惑人。
 	if len(q.RequireProtocols) > 0 {
-		query = query.Where("channels.protocol IN ?", q.RequireProtocols)
+		query = query.Where(model.ChannelKeyProtocolSQL+" IN ?", q.RequireProtocols)
 	}
 	if err := query.Find(&rows).Error; err != nil {
 		return nil, fmt.Errorf("查询候选渠道失败: %w", err)
 	}
-	// 来源在查询这一层就钉死，不留给下游从行内容猜
-	for i := range rows {
-		rows[i].fromFallbackQuery = fallback
-	}
 	return rows, nil
 }
 
-// buildCandidates 把查询结果行过一遍运行期条件，转成候选。
-//
-// fromFallbackQuery 由调用方从查询一并带来：它决定 Binding 指向哪一行
-// （兜底时指向默认模型那一行，见下），不能从行内容推断。
-func (r *Router) buildCandidates(rows []candidateRow, q CandidateQuery, now time.Time, fromFallbackQuery bool) []Candidate {
+func (r *Router) buildCandidates(rows []candidateRow, q CandidateQuery, now time.Time) []Candidate {
 	excluded := make(map[uint]bool, len(q.Exclude))
 	for _, id := range q.Exclude {
 		excluded[id] = true
@@ -208,84 +156,69 @@ func (r *Router) buildCandidates(rows []candidateRow, q CandidateQuery, now time
 
 	cands := make([]Candidate, 0, len(rows))
 	for _, rw := range rows {
-		if excluded[rw.ID] {
-			continue
-		}
-		// 冷却中的渠道直接出局：上游明确要求退避，继续打只会让限流更久
-		if _, cooling := r.state.InCooldown(rw.ID, now); cooling {
-			continue
-		}
-		fallback := false
-		if fromFallbackQuery {
-			// 兜底轮：开关必须真的开着。SQL 只粗筛了「有 default_model 这个键」，
-			// 开关状态在这里定 —— 判据复用 ChannelDefaultModel，与写入侧校验、
-			// 渠道列表显示同一个出口。开关关着的行在这里丢掉，
-			// 否则会把用户明确关掉的渠道重新拉进路由。
-			_, on := ChannelDefaultModel(rw.ExtraConfig)
-			if !on {
+		if rw.KeyID != 0 {
+			if excluded[rw.KeyID] {
 				continue
 			}
-			fallback = true
+		} else if excluded[rw.ID] {
+			continue
 		}
-		binding := model.ChannelModel{ID: rw.BindingID, ChannelID: rw.ID, PublicName: rw.PublicName, UpstreamName: rw.UpstreamName, Enabled: true, ProxyID: rw.BindingProxyID}
-		if fallback {
-			// 兜底候选的 Binding 指向默认模型那一行：PublicName 是计费键
-			// （计价引擎按白名单行的对外名查价），UpstreamName 用那一行
-			// **配置的上游名** —— 与精确命中同一语义。这一行可能配了
-			// 「对外名 → 上游名」映射：若忽略映射、直接拿对外名发上游，
-			// 上游会收到一个它不认识的名字，复现本功能要消灭的 2ms 502。
-			// （UpstreamName 非空由 normalizeWhitelist 保证：留空即归一成对外名；
-			// 行存在由查询的 JOIN 保证。）
-			binding.PublicName = rw.DefaultModel
-			binding.UpstreamName = rw.UpstreamName
+		if r.state != nil && rw.KeyID != 0 {
+			if _, cooling := r.state.InKeyCooldown(rw.KeyID, now); cooling {
+				continue
+			}
+		}
+		if r.state != nil {
+			if _, cooling := r.state.InCooldown(rw.ID, now); cooling {
+				continue
+			}
+		}
+		binding := model.ChannelModel{ID: rw.BindingID, ChannelID: rw.ID, PublicName: rw.PublicName, UpstreamName: rw.UpstreamName, Enabled: true}
+		// 凭据协议必须合法（空串 = 跟随渠道）。手工改库或损坏数据里的未知
+		// 协议不能静默落到默认 OpenAI 转换上 —— 那会把请求发到上游不认识的
+		// 形状，排障方向完全跑偏。与坏密文凭据一样剔出本轮并留日志。
+		if rw.KeyProtocol != "" && !model.ValidChannelKeyProtocol(rw.KeyProtocol) {
+			if r.logger != nil {
+				r.logger.Warn("渠道凭据协议非法，已从候选中剔除",
+					"channel_id", rw.ID, "channel", rw.Name,
+					"key_id", rw.KeyID, "key_name", rw.KeyName, "protocol", rw.KeyProtocol)
+			}
+			continue
 		}
 		maxConc := ChannelMaxConcurrency(rw.ExtraConfig)
 		c := Candidate{
-			Channel:   rw.Channel,
-			Binding:   binding,
-			Fallback:  fallback,
-			Available: SlotAvailable(rw.Slots, now),
-			Saturated: maxConc > 0 && r.state.Inflight(rw.ID) >= maxConc,
+			Channel: rw.Channel, Binding: binding, ChannelKeyID: rw.KeyID, ChannelKeyName: rw.KeyName,
+			ChannelKeyProtocol: rw.KeyProtocol,
+			Available:          SlotAvailable(rw.Slots, now),
+			Saturated:          maxConc > 0 && r.state.Inflight(rw.ID) >= maxConc,
 		}
-		plain, err := r.cipher.Decrypt(rw.APIKeyEnc)
-		if err != nil {
-			// 密文解不开（换过主密钥、数据损坏）还放行的话，请求会带着空密钥
-			// 发给上游、以 401 收场 —— 用户会去查上游，而问题其实在本地。
-			// 剔出本轮候选并留下日志；APIKeyEnc 为空的免密渠道不受影响。
-			r.logger.Warn("渠道密钥解密失败，已从候选中剔除",
-				"channel_id", rw.ID, "channel", rw.Name, "err", err)
-			continue
+		plain := ""
+		if rw.KeyAPIKeyEnc != "" {
+			if r.cipher == nil {
+				if r.logger != nil {
+					r.logger.Warn("渠道密钥解密器未就绪，已从候选中剔除",
+						"channel_id", rw.ID, "channel", rw.Name, "key_id", rw.KeyID, "key_name", rw.KeyName)
+				}
+				continue
+			}
+			var err error
+			plain, err = r.cipher.Decrypt(rw.KeyAPIKeyEnc)
+			if err != nil {
+				// 密文解不开（换过主密钥、数据损坏）还放行的话，请求会带着空密钥
+				// 发给上游、以 401 收场 —— 用户会去查上游，而问题其实在本地。
+				// 剔出本轮候选并留下日志；APIKeyEnc 为空的免密凭据不受影响。
+				if r.logger != nil {
+					r.logger.Warn("渠道密钥解密失败，已从候选中剔除",
+						"channel_id", rw.ID, "channel", rw.Name,
+						"key_id", rw.KeyID, "key_name", rw.KeyName, "err", err)
+				}
+				continue
+			}
 		}
 		c.APIKeyPlain = plain
 		cands = append(cands, c)
 	}
 	return cands
-}
-
-// mergeCandidates 把精确与兜底两段候选接起来，同一条渠道只保留精确那条。
-//
-// 一条渠道可以既精确命中、又开着兜底（用户既把模型名写进了白名单，
-// 也给这条渠道配了默认映射）。两轮查询都会收它，不去重的话它会以两个身份
-// 进候选链：第一次失败后 tried 记下渠道 ID，第二次被 filterTried 跳过 ——
-// 白耗一个重试轮次，等于凭空少一次故障转移机会。
-//
-// 保留精确那条而不是兜底那条：精确那条是用户明确为这个模型配置的行，
-// Binding 指向它自己的白名单行；兜底那条的 Binding 指向默认模型行，
-// 用它计费会把这次调用算到别的模型头上。
-func mergeCandidates(exact, fallback []Candidate) []Candidate {
-	seen := make(map[uint]bool, len(exact))
-	out := make([]Candidate, 0, len(exact)+len(fallback))
-	for _, c := range exact {
-		seen[c.Channel.ID] = true
-		out = append(out, c)
-	}
-	for _, c := range fallback {
-		if seen[c.Channel.ID] {
-			continue
-		}
-		out = append(out, c)
-	}
-	return out
 }
 
 // sortOrderOf 返回 id 在 order（密钥路由列表）里的下标；不在列表里时返回
@@ -312,11 +245,24 @@ func (r *Router) filterTried(cands []Candidate, tried []uint) []Candidate {
 	now := time.Now()
 	out := make([]Candidate, 0, len(cands))
 	for _, c := range cands {
-		if skip[c.Channel.ID] {
+		if c.ChannelKeyID != 0 {
+			if skip[c.ChannelKeyID] {
+				continue
+			}
+		} else if skip[c.Channel.ID] {
 			continue
 		}
-		if _, cooling := r.state.InCooldown(c.Channel.ID, now); cooling {
-			continue
+		if r.state != nil {
+			// 轮内也要复查凭据冷却：候选查询在循环外只做了一次，并发请求
+			// 或上一轮失败可能已经把某把凭据打进冷却（同渠道其它凭据仍可继续）。
+			if c.ChannelKeyID != 0 {
+				if _, cooling := r.state.InKeyCooldown(c.ChannelKeyID, now); cooling {
+					continue
+				}
+			}
+			if _, cooling := r.state.InCooldown(c.Channel.ID, now); cooling {
+				continue
+			}
 		}
 		out = append(out, c)
 	}
@@ -333,33 +279,12 @@ func (r *Router) filterTried(cands []Candidate, tried []uint) []Candidate {
 //     渠道，不该因为列表序号靠后就被一条当前不可用的渠道挡在前面；
 //  2. 同一可用档内按密钥列表顺序稳定排列（sortOrderOf，未列入的垫底）。
 //
-// **兜底候选（Fallback）永远排在精确命中的候选之后，且不吃密钥顺序。**
-// 必须在分区**之前**分成两段来排：可用性分区是稳定排序的前提，
-// 混在一起排会让兜底渠道挤进精确段。
+// 同一渠道内保留 SQL 返回的凭据优先级与 ID 顺序。
 func sortCandidates(cands []Candidate, keyOrder []uint) {
-	// 先把每条候选在密钥列表里的下标算好（不在列表里的垫底），再分层排序。
 	for i := range cands {
 		cands[i].keyOrder = sortOrderOf(keyOrder, cands[i].Channel.ID)
 	}
-	exact, fallback := splitFallback(cands)
-	sortByAvailabilityAndKeyOrder(exact)
-	sortByAvailabilityAndKeyOrder(fallback)
-	copy(cands, exact)
-	copy(cands[len(exact):], fallback)
-}
-
-// splitFallback 按是否兜底稳定分区：两段各自保持原相对顺序（即渠道 id 序）。
-func splitFallback(cands []Candidate) (exact, fallback []Candidate) {
-	exact = make([]Candidate, 0, len(cands))
-	fallback = make([]Candidate, 0, len(cands))
-	for _, c := range cands {
-		if c.Fallback {
-			fallback = append(fallback, c)
-		} else {
-			exact = append(exact, c)
-		}
-	}
-	return exact, fallback
+	sortByAvailabilityAndKeyOrder(cands)
 }
 
 // sortByAvailabilityAndKeyOrder 可用时段内且未达并发上限的渠道优先；

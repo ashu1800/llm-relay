@@ -158,6 +158,11 @@ func (s *ChannelState) Sweep(now time.Time) {
 			delete(s.until, id)
 		}
 	}
+	for id, until := range s.keyUntil {
+		if now.After(until) {
+			delete(s.keyUntil, id)
+		}
+	}
 }
 
 // StartSweeper 周期性执行 Sweep，跟着传入 ctx 的生命周期走。
@@ -205,10 +210,12 @@ func ParseRetryAfter(v string, now time.Time) time.Duration {
 // 收到 429 后按 Retry-After 把渠道暂时摘掉，让流量去别的渠道，
 // 而不是把同一个已限流的上游打得更惨。
 type ChannelState struct {
-	mu       sync.Mutex
-	until    map[uint]time.Time
-	inflight map[uint]int
-	rejected int64
+	mu            sync.Mutex
+	until         map[uint]time.Time
+	keyUntil      map[uint]time.Time
+	keyFailStreak map[uint]int
+	inflight      map[uint]int
+	rejected      int64
 	// latency 是各渠道最近成功响应的首包延迟（EWMA，毫秒），
 	// 外发到渠道运行期快照（Snapshot → LatencyMS），渠道页的运行状态
 	// tooltip 显示它。只记成功：失败渠道该被冷却，而不是参与比快。
@@ -225,15 +232,51 @@ type ChannelState struct {
 // NewChannelState 构造渠道状态表。
 func NewChannelState() *ChannelState {
 	return &ChannelState{
-		until:      map[uint]time.Time{},
-		inflight:   map[uint]int{},
-		latency:    map[uint]float64{},
-		failStreak: map[uint]int{},
+		until:         map[uint]time.Time{},
+		keyUntil:      map[uint]time.Time{},
+		keyFailStreak: map[uint]int{},
+		inflight:      map[uint]int{},
+		latency:       map[uint]float64{},
+		failStreak:    map[uint]int{},
 	}
 }
 
-// Cooldown 把渠道摘掉一段时间。已存在的更长冷却不会被缩短。
-//
+// CooldownKey 对单个渠道凭据设置冷却，避免坏密钥误伤同渠道其它密钥。
+func (s *ChannelState) CooldownKey(id uint, d time.Duration) bool {
+	if s == nil || id == 0 || d <= 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if until, ok := s.keyUntil[id]; ok && until.After(now) {
+		newUntil := now.Add(d)
+		if newUntil.After(until) {
+			s.keyUntil[id] = newUntil
+		}
+		return false
+	}
+	s.keyUntil[id] = now.Add(d)
+	return true
+}
+
+// InKeyCooldown 返回凭据冷却剩余时间。
+func (s *ChannelState) InKeyCooldown(id uint, now time.Time) (time.Duration, bool) {
+	if s == nil || id == 0 {
+		return 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	until, ok := s.keyUntil[id]
+	if !ok || !until.After(now) {
+		if ok {
+			delete(s.keyUntil, id)
+		}
+		return 0, false
+	}
+	return until.Sub(now), true
+}
+
 // 返回 true 表示渠道是**这一次调用才进入冷却的**（之前不在冷却中）：
 // 调用方（Service 的事件回调）用它把「渠道熔断了」只通知一次 ——
 // 冷却中的渠道反复 429 是常态，每次都喊一嗓子就是告警轰炸。
@@ -280,6 +323,18 @@ func (s *ChannelState) ClearCooldown(id uint) {
 	}
 	s.mu.Lock()
 	delete(s.until, id)
+	s.mu.Unlock()
+}
+
+// ClearKeyCooldown 手动恢复单把渠道凭据的冷却。
+// 更新或替换凭据的 API Key 后由管理接口调用，让新凭据立即参与路由。
+// 与 ClearCooldown 一致只清冷却，不顺手清连击计数。
+func (s *ChannelState) ClearKeyCooldown(id uint) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.keyUntil, id)
 	s.mu.Unlock()
 }
 
@@ -337,6 +392,28 @@ func (s *ChannelState) RecordLatency(id uint, ms int) {
 	} else {
 		s.latency[id] = float64(ms)
 	}
+}
+
+// NoteKeyFailure 把单把渠道凭据的连续失败计数加一，返回加一后的连击数。
+// 与渠道级 failStreak 分开：同渠道其它凭据不受牵连，也不该把整条渠道熔断。
+func (s *ChannelState) NoteKeyFailure(id uint) int {
+	if s == nil || id == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.keyFailStreak[id]++
+	return s.keyFailStreak[id]
+}
+
+// NoteKeySuccess 清零单把凭据的连续失败计数：成功一次即完全康复。
+func (s *ChannelState) NoteKeySuccess(id uint) {
+	if s == nil || id == 0 {
+		return
+	}
+	s.mu.Lock()
+	delete(s.keyFailStreak, id)
+	s.mu.Unlock()
 }
 
 // NoteFailure 把渠道的连续失败计数加一，返回加一后的连击数。
@@ -526,57 +603,6 @@ func ChannelMaxConcurrency(extra map[string]any) int {
 	}
 }
 
-// ChannelDefaultModelEnabled 只回答「开关是不是开着」，不管模型名填没填。
-//
-// 与 ChannelDefaultModel 分开是给写入侧校验用的：保存时要区分
-// 「开关关着」（合法，default_model 里残留什么都不影响路由）与
-// 「开关开着但没填名字」（非法，是个配了不生效的假象）。
-// 路由侧只关心两者相与的结果，用 ChannelDefaultModel 就够。
-func ChannelDefaultModelEnabled(extra map[string]any) bool {
-	if extra == nil {
-		return false
-	}
-	return truthyFlag(extra["default_model_enabled"])
-}
-
-// ChannelDefaultModel 从渠道扩展配置里读「默认模型映射」（白名单没精确命中的
-// 请求统一改写成的那个模型）。返回 (模型名, 是否开启)。
-//
-// 判据只在这一处：路由侧与渠道列表都调它，SQL 只做粗筛不重复判断 ——
-// 三处各判一次迟早会漂移，而漂移的表现是「界面上开着、路由里没开」。
-//
-// 两个键都有效才算开启。**「开关开着但模型名没填」等同于没开**，这一条最要紧：
-// 半残配置若被当成开启，路由会构造出一个上游名为空的候选，请求带着客户端的
-// 原名发出去，又变成那个 2ms 的 502 —— 正是本功能要消灭的东西。
-func ChannelDefaultModel(extra map[string]any) (string, bool) {
-	if extra == nil {
-		return "", false
-	}
-	if !truthyFlag(extra["default_model_enabled"]) {
-		return "", false
-	}
-	name, _ := extra["default_model"].(string)
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return "", false
-	}
-	return name, true
-}
-
-// truthyFlag 认布尔与它的字符串形式。
-//
-// 字符串形式是真实存在的：前端传字符串、手工改库、导入一份手写的备份。
-// 认出它比静默失效好 —— 「配了没反应」比报错更难查，而这个字段失效时
-// 用户看到的是「502 又回来了」，不会想到是这里。
-// 其余类型（数字等）一律当作未开启：宁可要用户重新点一次开关，
-// 也不要把 float64(0) 之外的任何值猜成「开」。
-func truthyFlag(v any) bool {
-	switch b := v.(type) {
-	case bool:
-		return b
-	case string:
-		return strings.EqualFold(strings.TrimSpace(b), "true")
-	default:
-		return false
-	}
-}
+// 默认模型映射已移除；保留旧函数签名以兼容历史调用方，但始终返回关闭。
+func ChannelDefaultModelEnabled(_ map[string]any) bool    { return false }
+func ChannelDefaultModel(_ map[string]any) (string, bool) { return "", false }

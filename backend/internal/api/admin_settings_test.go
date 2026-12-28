@@ -2,14 +2,12 @@ package api
 
 // 系统设置接口的 PG 集成测试（LLMRELAY_TEST_DSN 门控，与其余集成测试同一约定）。
 //
-// 这条用例专门钉一个已经上线过的 500：getSettings 里的原生 SQL 曾经统计
-// channel_models 上四档单价非 0 的行数，而 2026-10-27 把单价迁到 model_prices
-// 时那四列被 DROP 掉了。全新库（AutoMigrate 建出来的表根本没有这些列）与
-// 升级后的库都会直接报 `column "input_per1_m" does not exist`，
-// 整个「系统设置」页打不开 —— 而当时一条测试都没有覆盖过这个接口。
+// 这条用例钉住「系统设置」接口能在当前库表结构上跑通，并且 priced 计数
+// 来自内置美元价格目录（pricing.BuiltinCatalog().PriceCount()），不再查询
+// 任何数据库价格表 —— 旧实现曾因 SQL 查询已删除的单价列/表而整页 500。
 //
-// 为什么必须是真库：这条 SQL 有六条子查询，唯一会坏的地方是「列/表名不存在」，
-// 内存 fake 与编译期都不会发现。
+// 为什么必须是真库：getSettings 的原生 SQL 有多条子查询，列/表名不存在
+// 这类问题内存 fake 与编译期都不会发现。
 
 import (
 	"encoding/json"
@@ -25,6 +23,7 @@ import (
 
 	"llm-relay/internal/config"
 	"llm-relay/internal/model"
+	"llm-relay/internal/pricing"
 	"llm-relay/internal/store"
 )
 
@@ -45,23 +44,13 @@ func TestGetSettingsSucceedsOnCurrentSchema(t *testing.T) {
 			_ = sqlDB.Close()
 		}
 	})
-	// 按实体定义建表：channel_models 因此**没有**那四个单价列，
-	// 与线上升级后的库形状一致（这正是本用例要复现的前提）。
+	// 按实体定义建表；不建 model_prices 表也能跑通：priced 只来自内置目录。
 	if err := db.AutoMigrate(
-		&model.Channel{}, &model.ChannelModel{}, &model.ModelPrice{},
+		&model.Channel{}, &model.ChannelModel{},
 		&model.APIKey{}, &model.RequestLog{}, &model.RequestPayload{},
 	); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
-
-	// 造一条已定价的模型：只断言「能跑通」还不够，priced 的口径也要对上
-	price := model.ModelPrice{ModelName: "itest-settings-priced"}
-	if err := db.Create(&price).Error; err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		db.Exec(`DELETE FROM model_prices WHERE model_name LIKE 'itest-settings-%'`)
-	})
 
 	st, err := store.OpenByDSN(dsn)
 	if err != nil {
@@ -88,8 +77,13 @@ func TestGetSettingsSucceedsOnCurrentSchema(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	// 口径是「model_prices 的行数」，所以至少包含刚造的那一条
-	if resp.Counts.Priced < 1 {
-		t.Fatalf("priced 至少应为 1（model_prices 里有一条 itest 行），实际 %d", resp.Counts.Priced)
+	// 口径是内置美元价格目录中带有效价格的条目数，必须精确相等；
+	// 若有人改回查数据库价格表，这个断言会立刻失败。
+	want := int64(pricing.BuiltinCatalog().PriceCount())
+	if want < 1 {
+		t.Fatal("内置价格目录应至少有一条有效价格")
+	}
+	if resp.Counts.Priced != want {
+		t.Fatalf("priced 应等于内置目录有效条目数 %d，实际 %d", want, resp.Counts.Priced)
 	}
 }

@@ -16,6 +16,7 @@ import type {
   APIKey as APIKeyEntity,
   Channel as ChannelEntity,
   ChannelModel as ChannelBindingEntity,
+  ChannelKey as ChannelKeyEntity,
   ClientAlias as ClientAliasEntity,
   Proxy as ProxyEntity,
   RequestLog as RequestLogEntity
@@ -62,6 +63,10 @@ export interface Channel extends Omit<
     /** 当前在途请求数 */
     inflight: number
   }
+}
+
+export interface ChannelKey extends Omit<ChannelKeyEntity, 'models'> {
+  models: string[] | null
 }
 
 // SlotRule 描述渠道可用时段。结束时间早于开始时间表示跨午夜。
@@ -121,6 +126,9 @@ export interface APIKey
 
 /** 故障转移链路里的一次失败尝试（后端 relay.AttemptTrail 的落库形态） */
 export interface RetryTrailStep {
+  /** 旧日志没有上游凭据标识。 */
+  channel_key_id?: number
+  channel_key_name?: string
   channel_id: number
   channel_name: string
   status_code: number

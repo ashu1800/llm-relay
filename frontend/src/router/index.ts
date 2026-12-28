@@ -38,15 +38,6 @@ const routes: RouteRecordRaw[] = [
       },
       { path: 'keys', name: 'keys', component: () => import('@/views/KeysView.vue'), meta: { title: '密钥信息' } },
       { path: 'channels', name: 'channels', component: () => import('@/views/ChannelsView.vue'), meta: { title: '渠道管理' } },
-      // 模型定价（2026-10-27）：单价的唯一归属从「渠道 × 模型」搬到了模型级。
-      // 菜单里紧跟渠道管理 —— 两者一起回答「这次调用花了多少钱」：
-      // 渠道给倍率，这一页给基准单价。
-      {
-        path: 'pricing',
-        name: 'pricing',
-        component: () => import('@/views/ModelPricingView.vue'),
-        meta: { title: '模型定价' }
-      },
       // 分组管理已随分组功能一起移除（2026-10-26）。旧地址保留为跳转：
       // 收藏与历史记录里可能还指着 /console/groups，落到渠道管理是最近的去处
       {

@@ -82,8 +82,8 @@ export function costText(
 }
 
 // 多币种的展示顺序：按这张表定序，而不是按 Object.keys 的顺序 ——
-// 后者取决于后端 map 的遍历顺序，会让卡片和图例在两次刷新之间自己换位置。
-const ORDER = ['CNY', 'USD']
+// 历史日志可能仍含 CNY，但新计价统一 USD，因此 USD 优先展示。
+const ORDER = ['USD', 'CNY']
 
 /** costs 字段（币种 -> 金额字符串）里出现过的币种，按固定顺序排列 */
 export function currencyKeys(costs?: Record<string, string> | null): string[] {

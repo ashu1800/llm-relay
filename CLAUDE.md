@@ -1,8 +1,8 @@
 # CLAUDE.md
 
-个人自用优先的大模型 API 网关：多协议入站 → 密钥级「模型 → 渠道优先级」故障转移 → 按「渠道 × 模型」计价。
-Go 1.25 + Gin + GORM/PostgreSQL 后端，Vue 3 + Vite + Ant Design Vue 4 前端；前端产物
-`//go:embed` 进二进制，交付形态是「单个裸二进制 + systemd」。
+个人自用优先的大模型 API 网关：多协议入站 → 密钥级「模型 → 渠道优先级」故障转移 → 按「模型单价 × 渠道倍率」计费。
+Go 1.26.10 + Gin + GORM/PostgreSQL 后端，Vue 3 + Vite + Ant Design Vue 4 前端；前端产物
+`//go:embed` 进二进制，交付形态是单个裸二进制，由 systemd（Linux）或 SCM（Windows）托管。
 
 > 2026-10-26 破坏性重构：分组（ChannelGroup）整体移除。路由顺序由每把密钥的
 > 「模型 → 有序候选渠道」决定；轮询 / 最低延迟策略、分组 RPM/TPM、分组日预算
@@ -40,28 +40,28 @@ make build-embed             # 先构建前端、拷贝到 backend/internal/web/
 请求链路（改转发逻辑先读这条）：
 
 ```
-入站协议 → 归一成 OpenAI Chat（通用语，api/protocols.go）
+入站协议 → 对话端点归一成 OpenAI Chat（通用语，api/protocols.go）；图像/音频直通端点保持原样
   → 密钥鉴权 + 模型白名单 + 每模型渠道路由解析（api/middleware.go、api/admin.go 的 KeyRoutesOf）
   → 全局并发闸门 → relay.Service.Relay（候选链 = 密钥指定的有序渠道 + 故障转移）
-  → convert.UpstreamRequest 按渠道 protocol 转上游格式 → 上游
-  → 响应经 Translator 转回入站协议 → 写回客户端
+  → convert.UpstreamRequest 按渠道 protocol 转上游格式（直通端点原样）→ 上游
+  → 对话响应经 Translator 转回入站协议（直通端点原样回传）→ 写回客户端
   → finalizeLog（定价快照 + 报文留存 + 异步落库）
 ```
 
 | 位置 | 职责 |
 |---|---|
-| `backend/cmd/server/main.go` | 依赖装配、后台循环、优雅关闭（退出预算 3s+1.5s+0.5s） |
+| `backend/cmd/server/main.go` | 依赖装配、后台循环、优雅关闭（退出预算 Linux 3s+1.5s+0.5s，Windows 2.2s+1.3s+0.3s） |
 | `backend/internal/api/` | 路由与中间件、管理接口、WebSocket 实时推送、静态资源 |
 | `backend/internal/relay/service.go` | 故障转移编排：候选循环、冷却、失败记账、共识豁免 |
-| `backend/internal/relay/router.go` | 候选查询（按密钥路由的渠道集）、兜底候选合并、可用性优先排序 |
+| `backend/internal/relay/router.go` | 候选查询（按密钥路由的渠道集）、白名单精确匹配、可用性优先排序 |
 | `backend/internal/relay/forward.go` | 单次上游调用：协议转换、鉴权头、代理选择、超时 |
 | `backend/internal/relay/convert/` | 四协议双向编解码，SSE 逐事件改写 |
 | `backend/internal/relay/limit.go` | 密钥级 RPM（分组级 RPM/TPM 已随分组移除） |
 | `backend/internal/relay/logwriter.go` | 异步日志队列（容量 2048，队列满丢弃并计数） |
-| `backend/internal/pricing/engine.go` | 渠道×模型单价、时段倍率、定价快照 |
+| `backend/internal/pricing/engine.go` | 模型级单价、渠道倍率与时段规则、定价快照 |
 | `backend/internal/netguard/` | 出站 SSRF 防护（图标抓取、代理测试） |
 | `backend/internal/update/` | 版本检测、下载校验、原子自替换、回滚 |
-| `frontend/src/views/` | 五个管理页；看板页含请求日志列表（与概览卡共用筛选） |
+| `frontend/src/views/` | 五个管理页（看板 / 密钥 / 渠道 / 代理 / 系统设置，另有登录页）；看板页含请求日志列表（与概览卡共用筛选） |
 | `frontend/src/components/RequestLogPanel.vue` | 日志表（列宽测量、实时插行、键盘模型） |
 | `frontend/src/composables/useLive.ts` | 全局单条 WebSocket、断线重连、连接状态判定 |
 
@@ -96,7 +96,8 @@ make build-embed             # 先构建前端、拷贝到 backend/internal/web/
 14. 同一口径只允许一个实现：`relay.UsageTotal` / `relay.ClientKey` / `relay.ChannelDefaultModel`
     等都有注释说明「改口径必须一起改哪几处」。
 15. 错误回显不要带库细节：走 `writeInternalError` / `writeConflictOrInternal`。
-16. 超时与预算改动要一起看 `main.go` 顶部三个 shutdown 常量（总和必须小于 systemd 的 90s）。
+16. 超时与预算改动要一起看 `main.go` 顶部两组 shutdown 常量：Linux 为 3s+1.5s+0.5s，
+    Windows 为 2.2s+1.3s+0.3s（适配 SCM 约 5s 的停机宽限）；前者必须小于 systemd 的 90s。
 17. 注释解释「为什么」并记录实测依据（数字、复现方式、踩过的坑）；只写「做什么」的注释没有价值。
 
 ## 验证顺序
@@ -113,4 +114,4 @@ make build-embed             # 先构建前端、拷贝到 backend/internal/web/
 | `DEVELOPMENT.md` | 实现取舍与实测记录、验证脚本全集、发布流程 —— **改非显而易见的行为前先读** |
 | `UI-SPEC.md` | UI 规格（令牌、布局、列宽、动效的实测数据） |
 | `README.md` | 使用与部署说明 |
-| `deploy/install.sh` | 安装/升级的唯一部署方式 |
+| `deploy/install.sh` / `deploy/install.ps1` | Linux / Windows 的安装与升级方式 |

@@ -46,18 +46,24 @@ func TestForwarderRefusesToFallBackToDirect(t *testing.T) {
 	}
 }
 
-// 模型条目上的代理优先于渠道级：同一条渠道里可以只让某个模型走代理。
-func TestCandidateEgressProxyPriority(t *testing.T) {
-	base := Candidate{Channel: model.Channel{ProxyID: 3}}
-	if got := base.EgressProxyID(); got != 3 {
-		t.Errorf("没有模型级设置时应跟随渠道，实际 %d", got)
+// 模型条目不再单独指定代理，始终使用渠道级代理。
+func TestCandidateEgressProxyUsesChannel(t *testing.T) {
+	cases := []struct {
+		name    string
+		channel uint
+		binding uint
+		want    uint
+	}{
+		{"channel proxy", 3, 0, 3},
+		{"legacy model proxy ignored", 3, 9, 3},
+		{"direct", 0, 9, 0},
 	}
-	override := Candidate{Channel: model.Channel{ProxyID: 3}, Binding: model.ChannelModel{ProxyID: 9}}
-	if got := override.EgressProxyID(); got != 9 {
-		t.Errorf("模型级应当覆盖渠道级，实际 %d", got)
-	}
-	direct := Candidate{Channel: model.Channel{}}
-	if got := direct.EgressProxyID(); got != 0 {
-		t.Errorf("都没配就是直连，实际 %d", got)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cand := Candidate{Channel: model.Channel{ProxyID: tc.channel}, Binding: model.ChannelModel{ProxyID: tc.binding}}
+			if got := cand.EgressProxyID(); got != tc.want {
+				t.Errorf("EgressProxyID() = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }

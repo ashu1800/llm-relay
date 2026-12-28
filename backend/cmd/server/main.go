@@ -235,17 +235,9 @@ func run(ctx context.Context) error {
 	// run() 返回时才跑，那时已经过了优雅关闭的预算。收尾统一放在下面
 	// logs.CloseAndFlush(...)，给它一个明确的上限。
 
-	// ---- 定价 ----
-	// 单价一律**显式录入**：外部价格表（LiteLLM / 官网）里的模型命名与本站
-	// 对外模型名并不一致，自动同步会写进大量用不上的行，还会在用户改价后
-	// 被下一轮同步覆盖。宁可让人自己填，也不要有会漂移的假数据。
-	//
-	// 2026-11 P1 起多了一层「建议」：内嵌 LiteLLM 参考价库（CatalogStore）
-	// 供定价页搜索与一键填充，但填充发生在前端表单里、用户确认后才走
-	// 既有的保存接口落库 —— 建议价永远不直接进账本（与「自动同步」的
-	// 分界线就在这一步人眼确认）。
+	// 价格目录只取编译期内嵌快照，不读取旧 settings 副本或运行时更新。
+	priceCatalog := pricing.NewCatalogStore(nil)
 	priceEngine := pricing.NewEngine(st.DB(), 5*time.Minute)
-	priceCatalog := pricing.NewCatalogStore(st.DB())
 
 	// ---- 响应缓存（2026-11 P3）----
 	//

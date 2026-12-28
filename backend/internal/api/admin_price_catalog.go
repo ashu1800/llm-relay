@@ -123,12 +123,9 @@ func (s *Server) catalogRefresh(c *gin.Context) {
 	})
 }
 
-// registerCatalogRoutes 把参考价库路由挂到 model-prices 组下。
-// 放进 registerModelPriceRoutes 是刻意的：目录是定价页的附属功能，
-// 与 model-prices 同组意味着同一个鉴权与日志中间件链。
+// registerCatalogRoutes 把只读内置美元价格目录挂到 model-prices 组下。
 func registerCatalogRoutes(g *gin.RouterGroup, s *Server) {
 	cg := g.Group("/catalog")
 	cg.GET("/status", s.catalogStatus)
 	cg.GET("/search", s.catalogSearch)
-	cg.POST("/refresh", s.catalogRefresh)
 }

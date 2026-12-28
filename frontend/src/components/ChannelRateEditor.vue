@@ -11,10 +11,10 @@ export interface RateRule {
 
 // ChannelRate 是**渠道**的定价属性：只有倍率与时段规则。
 //
-// 2026-10-27：单价已迁到模型级（见 components/modelPricing.ts 与
-// views/ModelPricingView.vue）。这里刻意只留两件事 —— 它们表达的正是
-// 「这条渠道比标价贵/便宜多少」，与「某个模型值多少钱」是两个问题，
-// 混在一个编辑器里正是原来那个 740 行组件的来由。
+// 2026-10-27：单价来自内置美元目录；这里不提供价格维护页面。
+// 这里刻意只留两件事 —— 它们表达的正是「这条渠道比标价贵/便宜多少」，
+// 与「某个模型值多少钱」是两个问题，混在一个编辑器里正是原来那个
+// 740 行组件的来由。
 export interface ChannelRate {
   multiplier?: number
   peak_rules?: RateRule[]
@@ -58,7 +58,7 @@ export function hasRate(p?: ChannelRate | null): boolean {
  * 列表里显示的一行摘要。
  *
  * 不带币种符号：倍率是无量纲的乘数，与币种无关 ——
- * 币种和单价一起住在模型定价页。
+ * 模型单价来自随版本发布的内置 USD 目录。
  */
 export function rateSummary(p?: ChannelRate | null): string {
   if (!hasRate(p)) return '原价'
@@ -158,9 +158,8 @@ import { message } from '@/utils/feedback'
 
 // 渠道倍率编辑器：固定倍率 + 时段规则。
 //
-// 与原来的 ModelPricingEditor（740 行，含四个单价 + 币种 + 导入导出 +
-// 清零确认）相比，这里只保留真正的渠道属性。单价搬到模型定价页之后，
-// 那一整块（单价输入、币种符号、按币种清零确认）都不再属于渠道。
+// 与原来的渠道价格编辑器相比，这里只保留真正的渠道属性：倍率和时段规则。
+// 单价来自随版本发布的内置 USD 目录，不提供价格输入、币种或清零操作。
 const props = defineProps<{
   open: boolean
   modelName: string
@@ -264,8 +263,8 @@ const heatSegments = computed<HeatSegment[]>(() => {
     @ok="save"
   >
     <p class="tip">
-      倍率表达「这条渠道比标价贵/便宜多少」：1 = 按模型定价原价，0.5 = 五折，2 = 两倍。
-      <strong>单价本身在「模型定价」页按模型设置。</strong>
+      倍率表达「这条渠道比标价贵/便宜多少」：1 = 按内置模型标价原价，0.5 = 五折，2 = 两倍。
+      <strong>模型单价统一来自随版本发布的内置美元目录。</strong>
     </p>
 
     <a-form layout="vertical">

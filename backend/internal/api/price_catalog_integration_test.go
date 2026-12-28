@@ -69,10 +69,8 @@ func catalogFixture(t *testing.T) []byte {
 	return b
 }
 
-// 维度列的 upsert → 读回 → 计价端到端：
-// 只配图像价的模型必须被 Resolve 判成「有价」—— 这是 P1 最关键的一条
-// 行为变化（此前 IsZero 只看 token 四档，图像价会被当成漏配记 0）。
-func TestDimensionPriceRoundtripAndResolve(t *testing.T) {
+// 旧维度单价仍可读，但未知模型必须明确标记未定价。
+func TestLegacyDimensionPriceDoesNotOverrideBuiltin(t *testing.T) {
 	db := openCatalogTestDB(t)
 
 	ch := model.Channel{Name: "itest-usd", BaseURL: "http://x", Currency: model.CurrencyUSD, Enabled: true}
@@ -118,17 +116,8 @@ func TestDimensionPriceRoundtripAndResolve(t *testing.T) {
 
 	eng := pricing.NewEngine(db, time.Millisecond)
 	p, ok := eng.Resolve(context.Background(), ch.ID, name, time.Now())
-	if !ok {
-		t.Fatal("只配图像价的模型应能解析出价格")
-	}
-	if !p.Priced {
-		t.Error("只配图像价不应被判为漏配（Priced=false 会让图像账记 0）")
-	}
-	if !p.PerImage.Equal(mustDec("0.08")) {
-		t.Errorf("Resolve 的 PerImage 错误: %s", p.PerImage)
-	}
-	if !p.CostImages(2).Equal(mustDec("0.16")) {
-		t.Errorf("CostImages(2) = %s，期望 0.16", p.CostImages(2))
+	if !ok || p.Priced || p.Snapshot(time.Now())["priced"] != false || !p.PerImage.IsZero() {
+		t.Fatal("目录未命中，不能使用历史手工价格")
 	}
 }
 

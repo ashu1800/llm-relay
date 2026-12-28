@@ -31,7 +31,7 @@ import (
 // pricing_snapshot），要经过 GORM 建表、异步 LogWriter 与 numeric(18,8) 列
 // 才能成立；「渠道协议过滤」也只有真实 SQL 才能证明。
 //
-// 三条用例各用独立的测试上游 + 独立的 itest- 前缀模型名，可重复运行。
+// 三条用例各用独立的测试上游 + 内置目录模型，可重复运行。
 
 // directTestEnv 是一条用例的全部夹具。
 type directTestEnv struct {
@@ -53,7 +53,7 @@ func newDirectTestEnv(t *testing.T) *directTestEnv {
 	if err != nil {
 		t.Fatalf("连测试库失败: %v", err)
 	}
-	if err := db.AutoMigrate(&model.Channel{}, &model.ChannelModel{}, &model.ModelPrice{},
+	if err := db.AutoMigrate(&model.ChannelKey{}, &model.Channel{}, &model.ChannelModel{}, &model.ModelPrice{},
 		&model.RequestLog{}, &model.RequestPayload{}, &model.APIKey{}); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
@@ -66,8 +66,8 @@ func newDirectTestEnv(t *testing.T) *directTestEnv {
 		Service: relay.NewService(db, relay.NewRouter(db, nil), relay.Options{}, nil),
 	}}
 	env.cleanup = func(t *testing.T) {
-		db.Exec(`DELETE FROM request_payloads WHERE log_id IN (SELECT id FROM request_logs WHERE model_requested LIKE 'itest-d%')`)
-		db.Exec(`DELETE FROM request_logs WHERE model_requested LIKE 'itest-d%'`)
+		db.Exec(`DELETE FROM request_payloads WHERE log_id IN (SELECT id FROM request_logs WHERE channel_id IN (SELECT id FROM channels WHERE name LIKE 'itest-d%'))`)
+		db.Exec(`DELETE FROM request_logs WHERE channel_id IN (SELECT id FROM channels WHERE name LIKE 'itest-d%')`)
 		db.Exec(`DELETE FROM channel_models WHERE public_name LIKE 'itest-d%'`)
 		db.Exec(`DELETE FROM model_prices WHERE model_name LIKE 'itest-d%'`)
 		db.Exec(`DELETE FROM channels WHERE name LIKE 'itest-d%'`)
@@ -82,24 +82,22 @@ func newDirectTestEnv(t *testing.T) *directTestEnv {
 }
 
 // fixtureChannel 建一条指向假上游的 OpenAI 兼容渠道，白名单里挂一个
-// itest- 前缀的模型（对外名 → 上游名刻意不同，验证 multipart/JSON 改写都生效），
-// 并配一条「只含维度单价」的模型价。
-func (e *directTestEnv) fixtureChannel(t *testing.T, upstream *httptest.Server, publicName, upstreamName string, price model.ModelPrice) model.Channel {
+// 已知价格的模型（对外名 → 上游名刻意不同，验证 multipart/JSON 改写都生效），
+// 以实际内置目录的维度价格核算。
+func (e *directTestEnv) fixtureChannel(t *testing.T, upstream *httptest.Server, publicName, upstreamName string) model.Channel {
 	t.Helper()
 	ch := model.Channel{Name: "itest-direct-" + publicName, BaseURL: upstream.URL,
 		Currency: model.CurrencyUSD, Enabled: true, Protocol: model.ProtocolOpenAIChat}
 	if err := e.db.Create(&ch).Error; err != nil {
 		t.Fatal(err)
 	}
+	fixtureUpstreamKey(t, e.db, ch.ID)
 	if err := e.db.Create(&model.ChannelModel{
 		ChannelID: ch.ID, PublicName: publicName, UpstreamName: upstreamName, Enabled: true,
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
-	price.ModelName = publicName
-	if err := e.db.Create(&price).Error; err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(func() { e.db.Where("channel_id = ?", ch.ID).Delete(&model.ChannelModel{}) })
 	return ch
 }
 
@@ -133,14 +131,13 @@ func TestImagesGenerationsEndpoint(t *testing.T) {
 	upstream, captured := captureServer(t, func(r *http.Request) ([]byte, string) {
 		return []byte(`{"created":1,"data":[{"url":"u1"},{"url":"u2"}]}`), "application/json"
 	})
-	env.fixtureChannel(t, upstream, "itest-d-image", "itest-d-image-up",
-		model.ModelPrice{USDPerImage: mustDec("0.04")})
+	env.fixtureChannel(t, upstream, "gemini-2.5-flash-image", "itest-d-image-up")
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.POST("/v1/images/generations", env.server.imagesGenerations)
 
-	body := `{"model":"itest-d-image","prompt":"a cat","n":2}`
+	body := `{"model":"gemini-2.5-flash-image","prompt":"a cat","n":2}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -170,15 +167,15 @@ func TestImagesGenerationsEndpoint(t *testing.T) {
 
 	env.logs.CloseAndFlush(10*time.Second, nil)
 	var logRow model.RequestLog
-	if err := env.db.Where("model_requested = ?", "itest-d-image").Order("id desc").First(&logRow).Error; err != nil {
+	if err := env.db.Where("model_requested = ?", "gemini-2.5-flash-image").Order("id desc").First(&logRow).Error; err != nil {
 		t.Fatalf("日志未落库: %v", err)
 	}
 	if logRow.UsageKind != "image" {
 		t.Errorf("usage_kind = %q，期望 image", logRow.UsageKind)
 	}
 	// 2 张 × $0.04/张 = 0.08
-	if logRow.EstimatedCost.String() != "0.08" {
-		t.Errorf("estimated_cost = %s，期望 0.08（2 张 × 0.04）", logRow.EstimatedCost)
+	if logRow.EstimatedCost.String() != "0.078" {
+		t.Errorf("estimated_cost = %s，期望 0.078（2 张 × 0.039）", logRow.EstimatedCost)
 	}
 	if logRow.TotalTokens != 0 {
 		t.Errorf("图像请求不应有 token 计量: %d", logRow.TotalTokens)
@@ -193,15 +190,14 @@ func TestAudioSpeechEndpoint(t *testing.T) {
 	upstream, captured := captureServer(t, func(r *http.Request) ([]byte, string) {
 		return audio, "audio/mpeg"
 	})
-	env.fixtureChannel(t, upstream, "itest-d-tts", "itest-d-tts-up",
-		model.ModelPrice{USDPerCharacter: mustDec("0.000015")})
+	env.fixtureChannel(t, upstream, "tts-1", "itest-d-tts-up")
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.POST("/v1/audio/speech", env.server.audioSpeech)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/audio/speech",
-		strings.NewReader(`{"model":"itest-d-tts","input":"你好世界","voice":"alloy"}`))
+		strings.NewReader(`{"model":"tts-1","input":"你好世界","voice":"alloy"}`))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
@@ -229,7 +225,7 @@ func TestAudioSpeechEndpoint(t *testing.T) {
 
 	env.logs.CloseAndFlush(10*time.Second, nil)
 	var logRow model.RequestLog
-	if err := env.db.Where("model_requested = ?", "itest-d-tts").Order("id desc").First(&logRow).Error; err != nil {
+	if err := env.db.Where("model_requested = ?", "tts-1").Order("id desc").First(&logRow).Error; err != nil {
 		t.Fatalf("日志未落库: %v", err)
 	}
 	if logRow.UsageKind != "tts" {
@@ -248,8 +244,7 @@ func TestAudioTranscriptionsEndpoint(t *testing.T) {
 	upstream, captured := captureServer(t, func(r *http.Request) ([]byte, string) {
 		return []byte(`{"text":"hello","duration":30.5}`), "application/json"
 	})
-	env.fixtureChannel(t, upstream, "itest-d-asr", "itest-d-asr-up",
-		model.ModelPrice{USDPerSecond: mustDec("0.0001")})
+	env.fixtureChannel(t, upstream, "whisper-1", "itest-d-asr-up")
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
@@ -258,7 +253,7 @@ func TestAudioTranscriptionsEndpoint(t *testing.T) {
 	// 构造 multipart：model 字段（对外名）+ 文件部件
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
-	_ = mw.WriteField("model", "itest-d-asr")
+	_ = mw.WriteField("model", "whisper-1")
 	fw, _ := mw.CreateFormFile("file", "audio.mp3")
 	_, _ = fw.Write([]byte("FAKE-AUDIO-BYTES"))
 	_ = mw.Close()
@@ -298,7 +293,7 @@ func TestAudioTranscriptionsEndpoint(t *testing.T) {
 
 	env.logs.CloseAndFlush(10*time.Second, nil)
 	var logRow model.RequestLog
-	if err := env.db.Where("model_requested = ?", "itest-d-asr").Order("id desc").First(&logRow).Error; err != nil {
+	if err := env.db.Where("model_requested = ?", "whisper-1").Order("id desc").First(&logRow).Error; err != nil {
 		t.Fatalf("日志未落库: %v", err)
 	}
 	if logRow.UsageKind != "audio" {
@@ -321,6 +316,7 @@ func TestDirectEndpointsRejectAnthropicChannel(t *testing.T) {
 	if err := env.db.Create(&ch).Error; err != nil {
 		t.Fatal(err)
 	}
+	fixtureUpstreamKey(t, env.db, ch.ID)
 	if err := env.db.Create(&model.ChannelModel{
 		ChannelID: ch.ID, PublicName: "itest-d-reject", UpstreamName: "itest-d-reject", Enabled: true,
 	}).Error; err != nil {

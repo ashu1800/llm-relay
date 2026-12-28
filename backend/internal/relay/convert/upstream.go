@@ -305,6 +305,14 @@ func upstreamErrorMessage(body []byte, prefixKey string) string {
 	return string(body)
 }
 
+// IsChatUpstreamPath 报告这条出站路径是否属于会做协议转换的「对话」类请求。
+// 转发层收响应时也要用同一判据：非对话端点（embeddings 等）请求不做协议
+// 转换，响应也不该按协议改写 —— 否则 OpenAI 形状的 embeddings 响应会被
+// 当成 Anthropic 消息解成残缺的 chat.completion（data 整段丢掉）。
+func IsChatUpstreamPath(path string) bool {
+	return isChatPath(path)
+}
+
 // isChatPath 判断这次请求是不是「对话」类。
 func isChatPath(path string) bool {
 	return strings.HasPrefix(path, "/v1/chat/completions")

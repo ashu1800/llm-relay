@@ -207,10 +207,11 @@ func (f *Forwarder) Do(
 			return nil, fmt.Errorf("改写请求体失败: %w", err)
 		}
 		if !direct {
-			// 出站协议转换：站内统一是 OpenAI Chat，渠道声明的是上游协议。
+			// 出站协议转换：站内统一是 OpenAI Chat，凭据实际出站协议（凭据级
+			// 协议非空时覆盖渠道协议，空串跟随渠道）声明的才是上游协议。
 			// 路径也要一起换（Anthropic 是 /v1/messages，Gemini 的模型名在路径里）。
 			// 直通请求跳过：body 原样、路径原样（见函数头注释）。
-			path, body, err = convert.UpstreamRequest(cand.Channel.Protocol, upstreamPath, body, cand.Binding.UpstreamName)
+			path, body, err = convert.UpstreamRequest(cand.UpstreamProtocol(), upstreamPath, body, cand.Binding.UpstreamName)
 			if err != nil {
 				return nil, fmt.Errorf("转换上游请求失败: %w", err)
 			}
@@ -261,7 +262,7 @@ func (f *Forwarder) Do(
 	// 未知 beta 的代价是客户端拿到 400 且不会自动降级（Claude Code 实测会
 	// 原样重试一次，然后报错给用户）。非 Anthropic 渠道干脆不发这个头 ——
 	// OpenAI 兼容上游不认识它，静默丢弃就是需求要的行为。
-	if cand.Channel.Protocol == model.ProtocolAnthropic {
+	if cand.UpstreamProtocol() == model.ProtocolAnthropic {
 		for _, h := range []string{"anthropic-beta", "anthropic-version"} {
 			if v := inboundHeaders.Get(h); v != "" {
 				req.Header.Set(h, v)
@@ -276,7 +277,7 @@ func (f *Forwarder) Do(
 		req.Header.Set("Accept", "text/event-stream, application/json")
 	}
 
-	ApplyAuth(req, cand.Channel.Protocol, cand.APIKeyPlain, cand.Channel.CustomMap)
+	ApplyAuth(req, cand.UpstreamProtocol(), cand.APIKeyPlain, cand.Channel.CustomMap)
 	applyExtraHeaders(req, cand.Channel)
 
 	client, proxyCfg, err := f.clientFor(cand.EgressProxyID())
@@ -312,11 +313,21 @@ func (f *Forwarder) Do(
 		return att, nil
 	}
 
+	// 响应协议转换的判据与请求入口 convert.UpstreamRequest 对称：只有对话类
+	// 路径才按凭据实际出站协议改写。直通端点（direct）不转换；embeddings 等
+	// 非对话端点也不转换 —— 它们没有 Anthropic/Gemini 对应物，把 OpenAI 形状
+	// 的响应按 Anthropic 解会变成残缺的 chat.completion（data 整段丢掉）。
+	translateResponse := !direct && convert.IsChatUpstreamPath(upstreamPath)
+
 	// 依据响应内容类型判定是否流式，而不是只看请求参数
 	if isEventStream(resp.Header.Get("Content-Type")) {
 		// 上游协议与站内通用语不一致时在这里就地转换：
 		// 下游的用量抓取、日志留存与入站改写器看到的都是 OpenAI 的 SSE 分片
-		att.Stream = convert.UpstreamStream(cand.Channel.Protocol, resp.Body, cand.Binding.UpstreamName)
+		if translateResponse {
+			att.Stream = convert.UpstreamStream(cand.UpstreamProtocol(), resp.Body, cand.Binding.UpstreamName)
+		} else {
+			att.Stream = resp.Body
+		}
 		return att, nil
 	}
 
@@ -334,8 +345,8 @@ func (f *Forwarder) Do(
 	if len(raw) >= maxUpstreamResponseBody {
 		return att, fmt.Errorf("上游响应体超过上限 %d MB，已中止读取", maxUpstreamResponseBody>>20)
 	}
-	if !direct {
-		raw = convert.UpstreamResponseBody(cand.Channel.Protocol, raw, cand.Binding.UpstreamName)
+	if translateResponse {
+		raw = convert.UpstreamResponseBody(cand.UpstreamProtocol(), raw, cand.Binding.UpstreamName)
 	}
 	att.Body = raw
 	// 直通的音频二进制不是 JSON，解析必然失败返回无 usage —— 语义正确

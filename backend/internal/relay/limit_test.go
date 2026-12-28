@@ -265,42 +265,18 @@ func TestChannelMaxConcurrencyParsing(t *testing.T) {
 	}
 }
 
-// 「默认模型映射」的读取规则。
-//
-// 判据只在这一处 —— 路由侧与渠道列表都调它，SQL 不重复判断。
-// 最要紧的是「开关开着但模型名没填」必须等同于没开：这种半残配置如果被当成
-// 开启，路由会构造出一个上游名为空的候选，请求带着客户端原名发出去，
-// 又变成那个 2ms 的 502 —— 而这正是本功能要消灭的东西。
 func TestChannelDefaultModelParsing(t *testing.T) {
-	cases := []struct {
-		name      string
-		in        map[string]any
-		wantModel string
-		wantOn    bool
-	}{
-		{"空", nil, "", false},
-		{"无键", map[string]any{"max_concurrency": 8}, "", false},
-		{"开关与模型名齐全", map[string]any{"default_model_enabled": true, "default_model": "deepseek-chat"}, "deepseek-chat", true},
-		{"开关关闭", map[string]any{"default_model_enabled": false, "default_model": "deepseek-chat"}, "", false},
-		{"开关开着但没填模型名", map[string]any{"default_model_enabled": true}, "", false},
-		{"开关开着但模型名为空串", map[string]any{"default_model_enabled": true, "default_model": ""}, "", false},
-		{"开关开着但模型名只有空白", map[string]any{"default_model_enabled": true, "default_model": "   "}, "", false},
-		{"模型名前后空白要剪掉", map[string]any{"default_model_enabled": true, "default_model": "  deepseek-chat  "}, "deepseek-chat", true},
-		// 布尔值可能以字符串形式落在 jsonb 里：前端传字符串、或手工改库、
-		// 或导入一份手写的旧备份。认出它比静默失效好 —— 静默失效正是
-		// 本功能最该避免的失败方式（用户以为配好了，实际没生效）
-		{"开关是字符串 true", map[string]any{"default_model_enabled": "true", "default_model": "deepseek-chat"}, "deepseek-chat", true},
-		{"开关是字符串 false", map[string]any{"default_model_enabled": "false", "default_model": "deepseek-chat"}, "", false},
-		{"开关类型不认识", map[string]any{"default_model_enabled": float64(1), "default_model": "deepseek-chat"}, "", false},
-		{"模型名类型不是字符串", map[string]any{"default_model_enabled": true, "default_model": 42}, "", false},
-	}
-	for _, c := range cases {
-		gotModel, gotOn := ChannelDefaultModel(c.in)
-		if gotOn != c.wantOn {
-			t.Errorf("%s: 开关得到 %v，期望 %v", c.name, gotOn, c.wantOn)
+	for name, extra := range map[string]map[string]any{
+		"完整旧配置":  {"default_model_enabled": true, "default_model": "deepseek-chat"},
+		"字符串旧开关": {"default_model_enabled": "true", "default_model": "deepseek-chat"},
+		"空配置":    nil,
+	} {
+		modelName, enabled := ChannelDefaultModel(extra)
+		if enabled || modelName != "" {
+			t.Fatalf("%s: 旧默认模型映射必须被忽略，得到 (%q, %v)", name, modelName, enabled)
 		}
-		if gotModel != c.wantModel {
-			t.Errorf("%s: 模型名得到 %q，期望 %q", c.name, gotModel, c.wantModel)
+		if ChannelDefaultModelEnabled(extra) {
+			t.Fatalf("%s: 旧默认模型开关必须被忽略", name)
 		}
 	}
 }
@@ -377,5 +353,54 @@ func TestRateLimiterWaitMatchesWindow(t *testing.T) {
 	// 名额在 base+60s 滑出窗口；现在是 base+2s，还应等 58 秒
 	if wait != 58*time.Second {
 		t.Fatalf("等待时间应为 58s（按窗口起点算），实际 %v", wait)
+	}
+}
+
+// 凭据级冷却与渠道级冷却互不牵连；ClearKeyCooldown 只清凭据状态，
+// 不误清渠道冷却，也不把同名 ID 的渠道冷却抹掉。
+func TestChannelStateKeyCooldownAndClear(t *testing.T) {
+	cs := NewChannelState()
+	if !cs.CooldownKey(11, 30*time.Second) {
+		t.Fatal("首次凭据冷却应报告新进入")
+	}
+	if cs.CooldownKey(11, 5*time.Second) {
+		t.Fatal("凭据已在冷却中，延长不应报告新进入")
+	}
+	if left, in := cs.InKeyCooldown(11, time.Now()); !in || left < 20*time.Second {
+		t.Fatalf("凭据 11 应在冷却中且延长生效，left=%v in=%v", left, in)
+	}
+	if _, in := cs.InKeyCooldown(12, time.Now()); in {
+		t.Fatal("其他凭据不应受影响")
+	}
+	if _, in := cs.InCooldown(11, time.Now()); in {
+		t.Fatal("凭据冷却不应把渠道 11 冷却")
+	}
+	cs.Cooldown(1, 30*time.Second)
+	if _, in := cs.InKeyCooldown(1, time.Now()); in {
+		t.Fatal("渠道冷却不应把凭据 1 冷却")
+	}
+
+	cs.NoteKeyFailure(11)
+	cs.NoteKeyFailure(11)
+	cs.ClearKeyCooldown(11)
+	if _, in := cs.InKeyCooldown(11, time.Now()); in {
+		t.Fatal("ClearKeyCooldown 应立即恢复凭据")
+	}
+	if _, in := cs.InCooldown(1, time.Now()); !in {
+		t.Fatal("ClearKeyCooldown 不应误清渠道冷却")
+	}
+	if got := cs.NoteKeyFailure(11); got != 3 {
+		t.Fatalf("ClearKeyCooldown 不应顺手清掉凭据连击，期望 3 实际 %d", got)
+	}
+	cs.NoteKeySuccess(11)
+	if got := cs.NoteKeyFailure(11); got != 1 {
+		t.Fatalf("凭据成功后连击应清零，实际 %d", got)
+	}
+	var nilCS *ChannelState
+	nilCS.ClearKeyCooldown(1)
+	nilCS.NoteKeyFailure(1)
+	nilCS.NoteKeySuccess(1)
+	if _, in := nilCS.InKeyCooldown(1, time.Now()); in {
+		t.Fatal("空状态不应报告冷却")
 	}
 }
