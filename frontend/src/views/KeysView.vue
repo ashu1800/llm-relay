@@ -13,13 +13,12 @@ import {
   StopOutlined,
   PlayCircleOutlined,
   SearchOutlined,
-  ArrowUpOutlined,
-  ArrowDownOutlined,
+  ArrowLeftOutlined,
+  ArrowRightOutlined,
   CloseOutlined,
   EyeOutlined,
   EyeInvisibleOutlined,
   VerticalAlignTopOutlined,
-  ThunderboltOutlined
 } from '@ant-design/icons-vue'
 import { api } from '@/api/client'
 import { useFormValidate } from '@/composables/useFormValidate'
@@ -39,6 +38,7 @@ import { fmtTime } from '@/utils/fmtTime'
 
 // 表单校验（2026-09-24 UI 审评补）：原来名称的 required 只是个视觉星号，
 // 弹窗里失焦没有任何反应，填漏了只得到顶部一句 message
+import { AutoComplete } from 'ant-design-vue'
 import type { FormInstance, Rule } from 'ant-design-vue/es/form'
 
 import type { APIKey, Channel } from '@/api/types'
@@ -119,9 +119,6 @@ interface ModelRouteEntry {
 const form = reactive({
   name: '',
   rate_limit_rpm: 0,
-  enabled: true,
-  // 响应缓存按密钥显式开启（总闸在服务端配置里，默认关）
-  cache_enabled: false,
   // 模型集合（必填非空）：键与 model_entries 一一对应
   allowed_models: [] as string[],
   // 每模型的候选渠道（有序）。条目顺序跟随 allowed_models，
@@ -140,9 +137,9 @@ const channelsReady = ref(false)
 function routeIssue(id: number, model: string) {
   if (!channelsReady.value || channelsLoading.value) return ''
   const ch = channels.value.find((c) => c.id === id)
-  if (!ch) return '渠道已删除'
-  if (!ch.enabled) return '渠道已停用'
-  return ch.models?.includes(model) ? '' : '模型未启用或没有可用的上游密钥'
+  if (!ch) return '已删除'
+  if (!ch.enabled) return '已停用'
+  return ch.models?.includes(model) ? '' : '模型不可用'
 }
 
 function refresh() {
@@ -155,7 +152,8 @@ async function loadChannels() {
   channelsLoading.value = true
   try {
     const res = await api.get<{ items: Channel[] }>('/channels')
-    channels.value = res.items || []
+    if (!Array.isArray(res.items)) throw new Error('渠道列表不完整')
+    channels.value = res.items
     channelsReady.value = true
   } catch (e: any) {
     message.error('渠道候选加载失败：' + e.message)
@@ -167,7 +165,7 @@ async function loadChannels() {
 /** 渠道名查找（列表列与路由编辑器共用；渠道被删时如实显示占位） */
 function channelLabelOf(id: number): string {
   const ch = channels.value.find((c) => c.id === id)
-  return ch ? ch.name : '已删除的渠道 #' + id
+  return ch ? ch.name : '渠道 #' + id
 }
 
 /** 全部启用渠道的模型并集（去重升序）：模型下拉的选项 */
@@ -179,6 +177,8 @@ const modelOptions = computed(() => {
   }
   return Array.from(set).sort()
 })
+
+const availableModelOptions = computed(() => modelOptions.value.filter((model) => !form.allowed_models.includes(model)))
 
 /** 指定模型的候选渠道（启用的、白名单里有它的），按名称排序稳定展示 */
 function channelOptionsFor(model: string) {
@@ -203,21 +203,104 @@ watch(
   }
 )
 
+// 首选表示配置里第一条有效渠道，不预测运行时的冷却和故障转移。
+function firstUsable(entry: ModelRouteEntry) {
+  if (!channelsReady.value) return undefined
+  return entry.channels.find(id => !routeIssue(id, entry.model))
+}
+
+const routeEditor = ref<HTMLElement>()
+type RouteSelection = { model: string; id: number }
+const selectedRoute = ref<RouteSelection>()
+const dragRoute = ref<RouteSelection>()
+const dropTarget = ref<number>()
+
+// 下拉框收起时会同步修改 aria-expanded，在捕获阶段记录按键归属。
+let selectEscape: KeyboardEvent | undefined
+function captureEscape(event: KeyboardEvent) {
+  if ((event.target as HTMLElement).matches('[role="combobox"][aria-expanded="true"]')) {
+    selectEscape = event
+  }
+}
+function editorEscape(event: KeyboardEvent) {
+  if (event === selectEscape) {
+    selectEscape = undefined
+    event.stopPropagation()
+  } else if (selectedRoute.value) {
+    event.stopPropagation()
+    closeRouteActions()
+  }
+}
+
+function closeRouteActions() {
+  routeEditor.value?.querySelector<HTMLButtonElement>('[aria-expanded="true"].route-chip')?.focus()
+  selectedRoute.value = undefined
+}
+
+function selectRoute(model: string, id: number) {
+  const current = selectedRoute.value
+  selectedRoute.value = current?.model === model && current.id === id ? undefined : { model, id }
+}
+
+watch(modalOpen, () => {
+  selectedRoute.value = undefined
+  endDrag()
+})
+
+
+const showRouteErrors = ref(false)
+const routeGroups = computed(() => form.model_entries.map(entry => {
+  const rows = entry.channels.map(id => ({
+    id, name: channelLabelOf(id), issue: routeIssue(id, entry.model)
+  }))
+  const selection = selectedRoute.value
+  const activeIndex = selection?.model === entry.model ? entry.channels.indexOf(selection.id) : -1
+  const options = channelOptionsFor(entry.model).filter(o => !entry.channels.includes(o.value))
+  return {
+    entry, rows, options, activeIndex, active: rows[activeIndex],
+    primary: firstUsable(entry),
+    available: rows.filter(row => !row.issue).length
+  }
+}))
+const canAddRoutes = computed(() => channelsReady.value && routeGroups.value.some(g => g.options.length))
+
 function addChannel(entry: ModelRouteEntry, id: unknown) {
   const cid = Number(id)
   if (!cid || entry.channels.includes(cid)) return
+  selectedRoute.value = undefined
   entry.channels.push(cid)
 }
 function removeChannel(entry: ModelRouteEntry, idx: number) {
+  selectedRoute.value = undefined
   entry.channels.splice(idx, 1)
 }
-function moveChannel(entry: ModelRouteEntry, idx: number, dir: -1 | 1) {
-  const j = idx + dir
-  if (j < 0 || j >= entry.channels.length) return
-  const next = [...entry.channels]
-  const [moved] = next.splice(idx, 1)
-  next.splice(j, 0, moved)
-  entry.channels = next
+
+function moveChannel(entry: ModelRouteEntry, from: number, to: number) {
+  const ids = entry.channels
+  if (from === to || from < 0 || to < 0 || to >= ids.length) return
+  ids.splice(to, 0, ids.splice(from, 1)[0])
+}
+
+function startDrag(event: DragEvent, model: string, id: number) {
+  if (!event.dataTransfer) return
+  selectedRoute.value = undefined
+  dragRoute.value = { model, id }
+  event.dataTransfer.effectAllowed = 'move'
+  event.dataTransfer.setData('text/plain', String(id))
+}
+function dragOver(event: DragEvent, model: string, id: number) {
+  if (dragRoute.value?.model !== model) return
+  event.preventDefault()
+  dropTarget.value = id
+}
+function dropRoute(entry: ModelRouteEntry, idx: number) {
+  const source = dragRoute.value
+  if (source?.model === entry.model) moveChannel(entry, entry.channels.indexOf(source.id), idx)
+  endDrag()
+}
+function endDrag() {
+  dragRoute.value = undefined
+  dropTarget.value = undefined
 }
 
 const title = computed(() => (editing.value ? '编辑密钥' : '新建密钥'))
@@ -232,9 +315,19 @@ const formRef = ref<FormInstance>()
 
 const formRules: Record<string, Rule[]> = {
   name: [
-    { required: true, message: '给这把密钥起个名字：它在列表与日志里标识调用方', trigger: 'blur' },
+    { required: true, whitespace: true, message: '请输入密钥名称', trigger: 'blur' },
     { max: 64, message: '名字最长 64 个字符', trigger: 'blur' }
-  ]
+  ],
+  allowed_models: [{ type: 'array', required: true, min: 1, message: '请至少选择一个模型', trigger: 'change' }],
+  rate_limit_rpm: [{
+    trigger: 'blur',
+    validator: async () => {
+      const rpm = form.rate_limit_rpm
+      if (customRpm.value && (!Number.isInteger(rpm) || rpm < 1 || rpm > 1000000)) {
+        throw new Error('请输入 1 到 1000000 之间的整数')
+      }
+    }
+  }]
 }
 
 // 校验失败的统一收尾（滚动 + 聚焦）在 composables/useFormValidate.ts，
@@ -389,10 +482,10 @@ async function copyBaseUrl() {
 
 // 空白表单：新建、以及放弃改动后复位时共用同一份定义
 function blankForm() {
+  customRpm.value = false
+  showRouteErrors.value = false
   form.name = ''
   form.rate_limit_rpm = 0
-  form.enabled = true
-  form.cache_enabled = false
   form.allowed_models = []
   form.model_entries = []
 }
@@ -422,9 +515,9 @@ function openEdit(row: APIKey) {
   void loadChannels()
   editing.value = row
   form.name = row.name
+  showRouteErrors.value = false
   form.rate_limit_rpm = row.rate_limit_rpm
-  form.enabled = row.enabled
-  form.cache_enabled = row.cache_enabled
+  customRpm.value = !RPM_PRESETS.some(p => p.value === row.rate_limit_rpm)
   form.allowed_models = [...(row.allowed_models || [])]
   // 路由条目按 allowed_models 的顺序重建（channels 是数字 ID 的有序数组）。
   // model_channels 里可能有 allowed_models 之外的孤儿键（老数据 / 直接改库），
@@ -497,36 +590,33 @@ const NAME_PRESETS = [
   '自动化流水线 CI'
 ]
 
-const RPM_PRESETS = [
-  { label: '⚙ 跟随默认 (0)', val: 0 },
-  { label: '∞ 无限制 (-1)', val: -1 },
-  { label: '⚡ 60 RPM', val: 60 },
-  { label: '⚡ 180 RPM', val: 180 },
-  { label: '⚡ 300 RPM', val: 300 }
-]
-
-function autoWireAllRoutes() {
-  let addedCount = 0
-  for (const entry of form.model_entries) {
-    const available = channelOptionsFor(entry.model).map((o) => o.value)
-    for (const cid of available) {
-      if (!entry.channels.includes(cid)) {
-        entry.channels.push(cid)
-        addedCount++
-      }
-    }
-  }
-  if (addedCount > 0) {
-    message.success(`已为 ${form.model_entries.length} 个模型自动装配 ${addedCount} 条推荐渠道`)
-  } else {
-    message.info('当前所有模型已装配全部可用渠道')
-  }
+function filterName(input: string, option?: { value?: string | number }) {
+  return String(option?.value || '').toLowerCase().includes(input.trim().toLowerCase())
 }
 
-function topChannel(entry: { model: string; channels: number[] }, idx: number) {
-  if (idx <= 0) return
-  const [item] = entry.channels.splice(idx, 1)
-  entry.channels.unshift(item)
+const RPM_PRESETS = [
+  { label: '跟随全局', value: 0 },
+  { label: '不限', value: -1 },
+  ...[60, 180, 300].map(value => ({ label: `${value} 次/分钟`, value })),
+  { label: '自定义', value: 'custom' }
+]
+const customRpm = ref(false)
+
+function chooseRpm(value: unknown) {
+  customRpm.value = value === 'custom'
+  if (!customRpm.value) form.rate_limit_rpm = Number(value)
+  else if (form.rate_limit_rpm <= 0) form.rate_limit_rpm = 60
+  formRef.value?.clearValidate('rate_limit_rpm')
+}
+
+function autoWireAllRoutes() {
+  if (!canAddRoutes.value) return
+  let addedCount = 0
+  for (const { entry, options } of routeGroups.value) {
+    entry.channels.push(...options.map(o => o.value))
+    addedCount += options.length
+  }
+  message.success(`已追加 ${addedCount} 条渠道，原有顺序不变`)
 }
 
 const curlSnippet = computed(() => {
@@ -554,8 +644,10 @@ async function copyCurlSnippet() {
 // 「再建一把」那一支**不**问 —— 用户明确点的是「再建一把」，而且此时
 // 明文已经展示过、改动也已经落库，弹窗根本没打算关。
 function onCancel() {
+  if (saving.value) return
   if (createdKey.value) {
     createdKey.value = ''
+    createdRevealed.value = false
     blankForm()
     dirty.markClean()
     return
@@ -570,6 +662,7 @@ function closeModal() {
 }
 
 async function save() {
+  if (saving.value) return
   // 刚创建完、弹窗还开着（在展示明文）时，确定按钮的语义是「完成」而不是
   // 「再建一把」。原来它一直绑着创建动作，用户看完明文顺手点确定，
   // 就会静默建出第二把一模一样的密钥 —— 而且可以无限点下去。
@@ -577,33 +670,17 @@ async function save() {
     closeModal()
     return
   }
-  if (!(await validateForm())) return
-  // 模型与路由的前端预检：不选模型、或某模型一个渠道都没配，都过不去
-  //（后端 normalizeKeyRoutes 是最终守门，这里提前拦是为了少一次往返）。
-  //
-  // 错误用 message.warning 发出而不是字段下方 help：这两条是**跨字段**的
-  // 集合级校验（「每个被选模型都要有渠道」），单字段 help 放哪一个输入
-  // 控件上都不准确；顶部轻提示配 OK 文案，与 limit 那格「字段级错误进
-  // 字段」的分工是刻意的。
-  if (form.allowed_models.length === 0) {
-    message.warning('至少要为这把密钥选择一个模型')
+  if (!channelsReady.value || !formRef.value) return
+  showRouteErrors.value = true
+  if (!(await validateForm()) || saving.value || !modalOpen.value) return
+  // 把第一处问题带到视口中，长列表也能直接修正，不改动用户原有的排序。
+  await nextTick()
+  if (routeGroups.value.some(g => !g.rows.length || g.available !== g.rows.length)) {
+    const issue = routeEditor.value?.querySelector<HTMLElement>('.route-invalid, .route-empty')
+    if (issue?.matches('.route-invalid[aria-expanded="false"]')) issue.click()
+    issue?.scrollIntoView({ block: 'center' })
+    issue?.focus({ preventScroll: true })
     return
-  }
-  const emptyModel = form.model_entries.find((e) => e.channels.length === 0)
-  if (emptyModel) {
-    message.warning('模型「' + emptyModel.model + '」还没有配置任何候选渠道')
-    return
-  }
-  if (channelsLoading.value || !channelsReady.value) {
-    message.warning('请等待渠道加载完成，加载失败时请刷新重试')
-    return
-  }
-  for (const entry of form.model_entries) {
-    const invalid = entry.channels.find((id) => routeIssue(id, entry.model))
-    if (invalid) {
-      message.warning(`模型「${entry.model}」的候选「${channelLabelOf(invalid)}」不可用：${routeIssue(invalid, entry.model)}，请移除或更换`)
-      return
-    }
   }
   saving.value = true
   try {
@@ -612,19 +689,18 @@ async function save() {
     const body = {
       name: form.name.trim(),
       rate_limit_rpm: form.rate_limit_rpm,
-      cache_enabled: form.cache_enabled,
       allowed_models: [...form.allowed_models],
       model_channels: Object.fromEntries(
         form.model_entries.map((e) => [e.model, e.channels])
       )
     }
     if (editing.value) {
-      await api.put('/keys/' + editing.value.id, { ...body, enabled: form.enabled })
+      await api.put('/keys/' + editing.value.id, body)
       message.success('已更新')
       closeModal()
       await load()
     } else {
-      const res = await api.post<{ key: string }>('/keys', { ...body, enabled: form.enabled })
+      const res = await api.post<{ key: string }>('/keys', body)
       // 明文留在弹窗里方便立刻复制走（列表里也随时能看，见 ensureKey）
       createdKey.value = res.key
       await load()
@@ -913,8 +989,8 @@ onUnmounted(() => {
                           <span v-if="i > 0" class="pipe-arrow">›</span>
                           <span
                             class="route-channel-node"
-                            :class="{ 'is-missing': !!routeIssue(cid, entry.model), 'is-primary-route': i === 0 && !routeIssue(cid, entry.model) }"
-                            :title="(i === 0 ? '⚡ 首选主路：' : '优先级 #' + (i + 1) + '：') + channelLabelOf(cid)"
+                            :class="{ 'is-missing': !!routeIssue(cid, entry.model), 'is-primary-route': firstUsable(entry) === cid }"
+                            :title="(firstUsable(entry) === cid ? '首选：' : '优先级 #' + (i + 1) + '：') + channelLabelOf(cid)"
                           >
                             <span class="node-grip" aria-hidden="true">⋮</span>
                             <span class="node-idx">{{ i === 0 ? '1' : i + 1 }}</span>
@@ -996,173 +1072,108 @@ onUnmounted(() => {
     </section>
 
     <a-modal
-      v-model:open="modalOpen"
-      :title="createdKey ? '密钥创建成功' : title"
+      :open="modalOpen"
+      :class="{ 'api-key-editor': !createdKey }"
       :confirm-loading="saving"
+      :ok-button-props="{ disabled: !createdKey && !channelsReady }"
       :width="modalWidth(720)"
-      :ok-text="createdKey ? '完成' : '确定'"
+      :ok-text="createdKey ? '完成' : editing ? '保存更改' : '创建密钥'"
       :cancel-text="createdKey ? '再建一把' : '取消'"
       centered
+      destroy-on-close
       :mask-closable="false"
       @ok="save"
       @cancel="onCancel"
     >
-      <!-- 表单编辑区：未创建完成时展示 -->
-      <a-form v-if="!createdKey" ref="formRef" :model="form" :rules="formRules" layout="vertical">
-        <!-- 编辑密钥时的只读身份徽章与安全锁（方案 6） -->
-        <div v-if="editing" class="key-identity-anchor">
-          <span class="key-identity-lock">🔒</span>
-          <span class="key-identity-label">密钥凭据：</span>
-          <code class="key-identity-code mono">{{ editing.key_prefix }}…</code>
-          <span class="key-identity-tag">唯一凭据 · 核心只读</span>
+      <template #title>
+        <div class="editor-title">
+          {{ createdKey ? '密钥创建成功' : title }}
+          <code v-if="editing && !createdKey" class="mono" title="密钥前缀，只读">{{ editing.key_prefix }}…</code>
         </div>
-
-        <a-form-item label="名称" name="name">
-          <a-input v-model:value="form.name" placeholder="例如 本地客户端" />
-          <!-- 密钥名称场景联想标签（方案 9） -->
-          <div class="name-preset-chips">
-            <button
-              v-for="p in NAME_PRESETS"
-              :key="p"
-              type="button"
-              class="preset-chip"
-              @click="form.name = p"
-            >
-              {{ p }}
-            </button>
-          </div>
-        </a-form-item>
-
-        <a-form-item label="每分钟请求上限">
-          <a-input-number v-model:value="form.rate_limit_rpm" :min="-1" :max="1000000" style="width: 100%" />
-          <!-- RPM 常用预设微胶囊（方案 5） -->
-          <div class="rpm-preset-chips">
-            <button
-              v-for="p in RPM_PRESETS"
-              :key="p.val"
-              type="button"
-              class="preset-chip"
-              :class="{ 'is-active': form.rate_limit_rpm === p.val }"
-              @click="form.rate_limit_rpm = p.val"
-            >
-              {{ p.label }}
-            </button>
-          </div>
-          <div class="field-hint">0 表示跟随全局默认；负数表示这把密钥完全不限流。</div>
-        </a-form-item>
-
-        <a-form-item label="状态">
-          <a-switch v-model:checked="form.enabled" />
-          <span style="margin-left: 8px; font-size: var(--font-size-sm); color: var(--color-text-secondary)">
-            {{ form.enabled ? '启用（客户端可正常鉴权调用）' : '停用（客户端请求将收到 401）' }}
-          </span>
-        </a-form-item>
-
-        <a-form-item label="参与响应缓存">
-          <a-switch v-model:checked="form.cache_enabled" />
-          <span style="margin-left: 8px; font-size: var(--font-size-sm); color: var(--color-text-secondary)">
-            {{ form.cache_enabled
-              ? '开启（相同请求直接回放缓存答案，不打上游、不记账）'
-              : '关闭（每次请求都打上游）' }}
-          </span>
-          <div class="field-hint">
-            需要服务端先开启缓存总闸（RELAY_CACHE_ENABLED）。temperature&gt;0 的请求命中缓存会拿到与上次相同的答案 ——
-            编码 agent 的幂等重放适合开启；要求每次新鲜输出的密钥不要开。
-          </div>
-        </a-form-item>
-
-        <a-form-item label="可调用的模型" required>
-          <a-select
-            v-model:value="form.allowed_models"
-            mode="multiple"
-            :loading="channelsLoading"
-            placeholder="从渠道白名单中选择（可多选）"
-            :options="modelOptions.map((m) => ({ value: m, label: m }))"
-          />
-          <div class="field-hint">不选模型无法创建密钥；只有这里选中的模型可以被这把密钥调用。</div>
-        </a-form-item>
-
-        <a-form-item v-if="form.model_entries.length" required>
-          <template #label>
-            <div class="route-header-bar">
-              <span>每模型的渠道优先级</span>
-              <!-- 一键自动装配全部可用渠道（方案 2） -->
-              <a-button
-                type="link"
-                size="small"
-                class="auto-wire-btn"
-                @click="autoWireAllRoutes"
-              >
-                <ThunderboltOutlined /> 一键装配推荐渠道
-              </a-button>
+      </template>
+      <a-form v-if="!createdKey" ref="formRef" :model="form" :rules="formRules" layout="vertical" class="key-form"
+        @keydown.esc.capture="captureEscape" @keydown.esc="editorEscape">
+        <div class="key-fields">
+          <a-form-item label="密钥名称" name="name">
+            <AutoComplete v-model:value="form.name" placeholder="输入名称或选择常用名称"
+              :options="NAME_PRESETS.map(value => ({ value }))" :filter-option="filterName" />
+          </a-form-item>
+          <a-form-item label="每分钟请求上限" name="rate_limit_rpm">
+            <div class="rpm-controls">
+              <a-select :value="customRpm ? 'custom' : form.rate_limit_rpm" :options="RPM_PRESETS"
+                aria-label="限流模式" @change="chooseRpm" />
+              <a-form-item-rest v-if="customRpm">
+                <a-input-number v-model:value="form.rate_limit_rpm" :min="1" :max="1000000"
+                  :precision="0" :controls="false" aria-label="自定义每分钟请求上限" addon-after="RPM" />
+              </a-form-item-rest>
             </div>
-          </template>
-          <div class="route-editor">
-            <div v-for="entry in form.model_entries" :key="entry.model" class="route-entry">
-              <div class="route-head">
-                <ModelTag :name="entry.model" />
-                <span class="route-count">{{ entry.channels.length }} 个候选渠道</span>
-              </div>
-              <div class="route-list" role="list" :aria-label="entry.model + ' 的渠道优先级'">
-                <div
-                  v-for="(cid, idx) in entry.channels"
-                  :key="cid"
-                  class="route-item"
-                  :class="{ 'is-primary-route': idx === 0 }"
-                  role="listitem"
-                >
-                  <span class="route-idx" aria-hidden="true">{{ idx === 0 ? '⚡ 1' : idx + 1 }}</span>
-                  <span class="route-name">{{ channelLabelOf(cid) }}<small v-if="routeIssue(cid, entry.model)" class="route-missing"> · {{ routeIssue(cid, entry.model) }}</small></span>
-                  <a-space :size="0">
-                    <!-- 一键置顶为首选主路（方案 7） -->
-                    <a-button
-                      v-if="idx > 0"
-                      type="text"
-                      size="small"
-                      title="置顶为首选主路"
-                      :aria-label="'置顶 ' + channelLabelOf(cid)"
-                      @click="topChannel(entry, idx)"
-                    ><VerticalAlignTopOutlined /></a-button>
-                    <a-button
-                      type="text"
-                      size="small"
-                      :disabled="idx === 0"
-                      :aria-label="'上移 ' + channelLabelOf(cid)"
-                      @click="moveChannel(entry, idx, -1)"
-                    ><ArrowUpOutlined /></a-button>
-                    <a-button
-                      type="text"
-                      size="small"
-                      :disabled="idx === entry.channels.length - 1"
-                      :aria-label="'下移 ' + channelLabelOf(cid)"
-                      @click="moveChannel(entry, idx, 1)"
-                    ><ArrowDownOutlined /></a-button>
-                    <a-button
-                      type="text"
-                      size="small"
-                      danger
-                      :aria-label="'移除 ' + channelLabelOf(cid)"
-                      @click="removeChannel(entry, idx)"
-                    ><CloseOutlined /></a-button>
-                  </a-space>
-                </div>
-                <div v-if="!entry.channels.length" class="route-empty">
-                  还没有候选渠道 —— 该模型将被这条密钥调用时直接报「没有可用渠道」
-                </div>
-              </div>
-              <a-select
-                :value="null"
-                show-search
-                option-filter-prop="label"
-                placeholder="添加候选渠道"
-                style="width: 100%; margin-top: 6px"
-                :options="channelOptionsFor(entry.model).filter((o) => !entry.channels.includes(o.value))"
-                @change="(v: any) => { addChannel(entry, v) }"
-              />
-            </div>
-          </div>
-          <div class="field-hint">渠道按顺序依次尝试，前面的失败自动换下一条；候选只列白名单里有该模型的启用渠道。</div>
+          </a-form-item>
+        </div>
+        <a-form-item label="可调用模型" name="allowed_models" class="allowed-models">
+          <a-select v-model:value="form.allowed_models" mode="multiple" show-search :loading="channelsLoading"
+            :disabled="!channelsReady" placeholder="搜索并选择模型，可多选" aria-label="可调用模型"
+                        :options="availableModelOptions.map(value => ({ value, label: value }))"
+            :not-found-content="availableModelOptions.length ? '没有匹配的模型' : modelOptions.length ? '所有可用模型已添加' : '请先在渠道管理中启用模型和上游密钥'" />
         </a-form-item>
+        <div v-if="channelsLoading" class="channel-load" role="status"><a-spin size="small" />正在加载渠道…</div>
+        <div v-else-if="!channelsReady" class="channel-load" role="alert">
+          渠道加载失败，暂时无法保存
+          <a-button size="small" @click="loadChannels"><ReloadOutlined />重新加载</a-button>
+        </div>
+        <section v-else-if="routeGroups.length" ref="routeEditor" class="route-editor" aria-label="渠道优先级">
+          <header class="route-header-bar">
+            <h3>渠道优先级</h3>
+            <span class="order-note">从左到右依次尝试，拖动排序或点击编辑</span>
+            <a-tooltip title="为所有已选模型追加可用渠道，保留原有顺序">
+              <a-button size="small" :disabled="!canAddRoutes" @click="autoWireAllRoutes">补齐所有渠道</a-button>
+            </a-tooltip>
+          </header>
+          <section v-for="{ entry, rows: candidates, options, primary, available, active, activeIndex } in routeGroups"
+            :key="entry.model" class="route-entry" :aria-label="entry.model">
+            <div class="route-head">
+              <ModelTag :name="entry.model" />
+              <span class="route-count" :class="{ 'route-problem': available < candidates.length }">
+                {{ available }}/{{ candidates.length }} 可用
+              </span>
+            </div>
+            <div class="route-chain">
+              <ol v-if="candidates.length" class="route-list" :aria-label="entry.model + ' 的渠道优先级'">
+                <li v-for="({ id, name, issue }, idx) in candidates" :key="id" class="route-item">
+                  <button type="button" class="route-chip" draggable="true"
+                    :class="{ 'route-invalid': issue, 'route-primary': id === primary,
+                      'drop-target': dragRoute?.model === entry.model && dropTarget === id && dragRoute.id !== id }"
+                    :aria-expanded="active?.id === id" :title="name + (issue ? ' · ' + issue + '，请移除' : ' · 点击编辑，拖动排序')"
+                    @click="selectRoute(entry.model, id)" @dragstart="startDrag($event, entry.model, id)"
+                    @dragover="dragOver($event, entry.model, id)" @drop.prevent="dropRoute(entry, idx)" @dragend="endDrag"
+                    @keydown.alt.left.prevent="moveChannel(entry, idx, idx - 1)"
+                    @keydown.alt.right.prevent="moveChannel(entry, idx, idx + 1)">
+                    <span class="route-idx">{{ idx + 1 }}</span>
+                    <span class="route-name">{{ name }}</span>
+                    <span v-if="issue" class="route-status">{{ issue }}</span>
+                    <span v-else-if="id === primary" class="route-status">首选</span>
+                  </button>
+                </li>
+              </ol>
+              <a-select v-if="options.length" class="add-candidate" size="small" :value="null" show-search
+                option-filter-prop="label" placeholder="添加渠道" :aria-label="'为 ' + entry.model + ' 添加渠道'"
+                :dropdown-match-select-width="200" :options="options" @change="(v: unknown) => addChannel(entry, v)" />
+              <span v-if="!candidates.length" class="route-empty" :class="{ 'route-problem': showRouteErrors || !options.length }" tabindex="-1">
+                {{ options.length ? '请至少添加一条渠道' : '暂无渠道，请移除此模型或检查渠道配置' }}
+              </span>
+              <div v-if="active" class="route-actions" role="group" :aria-label="'编辑 ' + active.name">
+                <span class="action-name" :title="active.name">{{ active.name }}</span>
+                <a-button type="text" size="small" :disabled="activeIndex === 0 || !!active.issue"
+                  @click="moveChannel(entry, activeIndex, 0)"><VerticalAlignTopOutlined />置顶</a-button>
+                <a-button type="text" size="small" :disabled="activeIndex === 0"
+                  @click="moveChannel(entry, activeIndex, activeIndex - 1)"><ArrowLeftOutlined />前移</a-button>
+                <a-button type="text" size="small" :disabled="activeIndex === candidates.length - 1"
+                  @click="moveChannel(entry, activeIndex, activeIndex + 1)"><ArrowRightOutlined />后移</a-button>
+                <a-button type="text" size="small" danger @click="removeChannel(entry, activeIndex)">移除</a-button>
+                <a-button type="text" size="small" aria-label="收起操作" @click="closeRouteActions"><CloseOutlined /></a-button>
+              </div>
+            </div>
+          </section>
+        </section>
       </a-form>
 
       <!-- 创建成功后：收敛隐藏表单，展示纯粹聚焦的凭据交付舱（方案 3 & 4） -->
@@ -1269,8 +1280,8 @@ onUnmounted(() => {
                 <span v-if="i > 0" class="pipe-arrow">›</span>
                 <span
                   class="route-channel-node"
-                  :class="{ 'is-missing': !!routeIssue(cid, entry.model), 'is-primary-route': i === 0 && !routeIssue(cid, entry.model) }"
-                  :title="(i === 0 ? '⚡ 首选主路：' : '优先级 #' + (i + 1) + '：') + channelLabelOf(cid)"
+                  :class="{ 'is-missing': !!routeIssue(cid, entry.model), 'is-primary-route': firstUsable(entry) === cid }"
+                  :title="(firstUsable(entry) === cid ? '首选：' : '优先级 #' + (i + 1) + '：') + channelLabelOf(cid)"
                 >
                   <span class="node-grip" aria-hidden="true">⋮</span>
                   <span class="node-idx">{{ i === 0 ? '1' : i + 1 }}</span>
@@ -1642,91 +1653,106 @@ onUnmounted(() => {
   font-weight: 700;
 }
 
-/* ---- 编辑密钥身份锚点（方案 6） ---- */
-.key-identity-anchor {
+/* 调用密钥编辑器：仅正文滚动，所有模型的候选渠道保持展开。 */
+:global(.api-key-editor .ant-modal-content) { padding: 0; }
+:global(.api-key-editor .ant-modal-header) { background: transparent; margin: 0; padding: 16px 20px; }
+:global(.api-key-editor .ant-modal-body) { padding: 0 20px 16px; max-height: calc(100dvh - 152px); }
+:global(.api-key-editor .ant-modal-footer) { margin: 0; border-top: 1px solid var(--color-border); padding: 12px 20px; }
+.editor-title { display: flex; align-items: center; gap: 12px; padding-right: 32px; }
+.editor-title code, .order-note, .route-count, .route-idx, .route-empty, .switch-note, .key-help {
+  font-size: var(--font-size-sm);
+  font-weight: 400;
+  color: var(--color-text-secondary);
+}
+.editor-title code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.key-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.key-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
+.key-form :deep(.ant-form-item) { margin-bottom: 0; min-width: 0; }
+.key-form :deep(.ant-form-item-label) { padding-bottom: 4px; }
+.key-form :deep(.ant-form-item-label > label) { height: 20px; font-size: var(--font-size-md); }
+.rpm-controls, .switch-field, .channel-load { display: flex; align-items: center; gap: 8px; }
+.rpm-controls > * { flex: 1; min-width: 0; }
+.rpm-controls :deep(.ant-input-number-group-wrapper) { flex: 1.4; }
+.rpm-controls :deep(.ant-input-number) { width: 100%; }
+.switch-field { min-height: 28px; font-size: var(--font-size-md); flex-wrap: wrap; }
+.key-help { cursor: help; }
+.allowed-models :deep(.ant-select-selection-item) { max-width: 100%; }
+.route-header-bar, .route-head, .route-chain, .route-actions, .route-chip, .route-list {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
-  border-radius: var(--radius-control);
-  background: color-mix(in oklab, var(--color-bg) 70%, var(--color-fg));
-  border: 1px solid var(--color-border);
-  margin-bottom: 14px;
 }
-.key-identity-lock {
-  font-size: var(--font-size-sm);
+.route-header-bar { min-height: 32px; margin-bottom: 8px; flex-wrap: wrap; }
+.route-header-bar h3 { font-size: var(--font-size-panel); font-weight: 600; color: var(--color-text); margin: 0; }
+.route-header-bar :deep(.ant-btn) { margin-left: auto; height: 28px; }
+.route-entry {
+  display: grid;
+  grid-template-columns: 164px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+  padding: 8px 0;
+  border-top: 1px solid var(--color-border);
 }
-.key-identity-label {
-  font-size: var(--font-size-xs);
-  color: var(--color-text-secondary);
-}
-.key-identity-code {
-  font-size: var(--font-size-sm);
-  color: var(--text-primary-ink);
-  font-weight: 600;
-}
-.key-identity-tag {
-  margin-left: auto;
-  font-size: var(--font-size-2xs);
-  font-family: var(--font-family-mono);
-  color: var(--color-text-secondary);
-  background: color-mix(in oklab, var(--color-text-secondary) 15%, transparent);
-  padding: 1px 6px;
-  border-radius: var(--radius-control);
-}
-
-/* ---- 场景微联想与常用 RPM 预设胶囊（方案 5 & 9） ---- */
-.name-preset-chips,
-.rpm-preset-chips {
-  display: flex;
-  flex-wrap: wrap;
+.route-head { flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
+.route-head :deep(.model-tag) { min-width: 0; }
+.route-count { padding-left: 8px; font-variant-numeric: tabular-nums; line-height: 16px; }
+.route-chain, .route-list { flex-wrap: wrap; gap: 6px; min-width: 0; }
+.route-chain { min-height: 42px; }
+.route-list { margin: 0; padding: 0; list-style: none; max-width: 100%; }
+.route-item { display: flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; }
+.route-item + .route-item::before { content: '›'; color: var(--color-text-secondary); }
+.route-chip {
+  min-width: 0;
+  height: 32px;
   gap: 6px;
-  margin-top: 6px;
-}
-.preset-chip {
-  padding: 1px 8px;
-  border-radius: var(--radius-control);
-  font-size: var(--font-size-xs);
-  font-family: var(--font-family-base);
+  padding: 0 8px;
+  font-size: var(--font-size-md);
+  color: var(--color-text);
   border: 1px solid var(--color-border);
-  background: color-mix(in oklab, var(--color-bg) 60%, var(--color-fg));
-  color: var(--color-text-secondary);
-  cursor: var(--cursor-hand);
-  transition: all 0.15s ease;
+  border-radius: var(--radius-control);
+  background: var(--color-fg);
+  cursor: grab;
 }
-.preset-chip:hover {
-  border-color: var(--color-primary);
-  color: var(--text-primary-ink);
-  background: var(--color-icon-hover-bg);
+.route-chip:active { cursor: grabbing; }
+.route-idx { font-variant-numeric: tabular-nums; }
+.route-name { overflow: hidden; text-overflow: ellipsis; max-width: 152px; white-space: nowrap; }
+.route-status { flex: none; font-size: var(--font-size-sm); }
+.route-primary { background: color-mix(in srgb, var(--color-primary) 8%, var(--color-fg)); }
+.route-primary .route-status { color: var(--text-primary-ink); }
+.route-invalid .route-status, .route-problem { color: var(--text-red); }
+.route-chip:hover, .route-chip[aria-expanded='true'] { border-color: var(--text-primary-ink); }
+.add-candidate { width: 104px; }
+.add-candidate :deep(.ant-select-selector) { min-height: 32px; align-items: center; }
+.add-candidate :deep(.ant-select-selection-placeholder) { color: var(--color-text-secondary); }
+.route-actions {
+  flex: 1 0 100%;
+  min-width: 0;
+  gap: 4px;
+  flex-wrap: wrap;
+  padding: 4px;
+  background: var(--color-bg);
+  border-radius: var(--radius-control);
 }
-.preset-chip.is-active {
-  border-color: color-mix(in oklab, var(--color-primary) 45%, var(--color-border));
-  background: color-mix(in oklab, var(--color-primary) 14%, transparent);
-  color: var(--text-primary-ink);
-  font-weight: 600;
+.route-actions :deep(.ant-btn) { padding-inline: 4px; height: 28px; font-size: var(--font-size-sm); }
+.action-name { flex: 1; min-width: 0; overflow-wrap: anywhere; padding-left: 4px; font-size: var(--font-size-sm); }
+.route-chip.drop-target, .route-chip:focus-visible, .route-invalid:focus, .route-empty:focus, .key-help:focus-visible {
+  outline: 2px solid var(--text-primary-ink);
+  outline-offset: -2px;
+  border-radius: var(--radius-control);
 }
-
-/* ---- 路由头部栏与一键装配（方案 2） ---- */
-.route-header-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-}
-.auto-wire-btn {
-  padding: 0;
-  height: auto;
-  font-size: var(--font-size-xs);
-}
-
-/* ---- 拓扑编辑区独立限高视窗（方案 10） ---- */
-.route-editor {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  max-height: 380px;
-  overflow-y: auto;
-  padding-right: 4px;
+@media (max-width: 640px) {
+  :global(.api-key-editor .ant-modal-body) { padding-inline: 12px; }
+  :global(.api-key-editor .ant-modal-header) { padding-inline: 12px; }
+  :global(.api-key-editor .ant-modal-footer) { padding-inline: 12px; }
+  .key-fields { grid-template-columns: minmax(0, 1fr); }
+  .order-note { order: 1; width: 100%; }
+  .route-entry { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .route-head { flex-direction: row; align-items: center; gap: 8px; }
+  .route-count { margin-left: auto; flex: none; }
+  .route-chain { min-height: 0; }
+  .action-name { flex-basis: 100%; }
+  .route-actions { gap: 0; justify-content: space-between; }
+  .route-actions :deep(.ant-btn) { height: 32px; padding-inline: 2px; }
 }
 
 /* ---- 即开即用 cURL 接入测试台（方案 4） ---- */
@@ -1780,47 +1806,6 @@ onUnmounted(() => {
   overflow-x: auto;
   white-space: pre-wrap;
   word-break: break-all;
-}
-.route-entry {
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-control);
-  padding: 8px 10px;
-}
-.route-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
-.route-count { color: var(--color-text-secondary); font-size: var(--font-size-sm); }
-.route-list { display: flex; flex-direction: column; gap: 2px; }
-.route-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 2px 4px;
-  border-radius: var(--radius-control);
-}
-.route-item:hover { background: var(--color-icon-hover-bg); }
-/* 序号章：等宽固定宽，多位数也对齐 */
-.route-idx {
-  flex: none;
-  width: 20px;
-  text-align: center;
-  font-family: var(--font-family-mono);
-  font-size: var(--font-size-sm);
-  color: var(--text-primary-ink);
-  background: color-mix(in oklab, var(--color-primary) 13%, transparent);
-  border-radius: var(--radius-pill);
-}
-.route-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--font-size-sm);
-  color: var(--color-text-secondary);
-}
-.route-empty {
-  padding: 4px;
-  font-size: var(--font-size-sm);
-  color: var(--text-red);
 }
 
 .key-box {

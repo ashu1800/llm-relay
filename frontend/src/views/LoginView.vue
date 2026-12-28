@@ -38,6 +38,7 @@ let lockTimer: number | null = null
 
 const canSubmitKey = computed(() => key.value.trim().length > 0 && lockSeconds.value === 0 && !submitting.value)
 const canSubmitCode = computed(() => isCompleteCode(code.value) && lockSeconds.value === 0 && !submitting.value)
+let lastAutoSubmittedCode = ''
 
 // 登录成功后回哪：只接受站内路径（必须以 / 开头且不是 //），
 // 否则 ?redirect=//evil.com 会把人带出站 —— open redirect。
@@ -96,6 +97,18 @@ async function submitKey() {
   }
 }
 
+function handleCodeInput() {
+  code.value = sanitizeCode(code.value)
+  if (!isCompleteCode(code.value)) {
+    lastAutoSubmittedCode = ''
+    return
+  }
+  if (!canSubmitCode.value || code.value === lastAutoSubmittedCode) return
+  // 只针对这次输入自动提交一次。失败后保留原码，避免组件更新或限流结束时重复请求。
+  lastAutoSubmittedCode = code.value
+  void submitCode()
+}
+
 async function submitCode() {
   const c = code.value.trim()
   if (!isCompleteCode(c) || submitting.value) return
@@ -104,6 +117,7 @@ async function submitCode() {
   try {
     await auth.loginTotp(c)
     code.value = ''
+    lastAutoSubmittedCode = ''
     message.success('登录成功')
     await goNext()
   } catch (e) {
@@ -176,7 +190,7 @@ watch(
             autofocus
             class="code-input mono"
             aria-label="动态码"
-            @input="code = sanitizeCode(code)"
+            @input="handleCodeInput"
             @pressEnter="submitCode"
           >
             <template #prefix>
