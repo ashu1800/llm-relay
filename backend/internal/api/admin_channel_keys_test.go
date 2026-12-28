@@ -133,8 +133,8 @@ func TestChannelKeysAdminRoundTrip(t *testing.T) {
 		name string
 		want uint
 	}{{0, "beta", b.ID}, {a.ID, "", a.ID}, {0, "", b.ID}} {
-		_, k, err := pickTestBinding(db, ch.ID, item.id, item.name)
-		if err != nil || k.ID != item.want {
+		_, keys, err := pickTestBinding(db, ch.ID, item.id, item.name)
+		if err != nil || len(keys) != 1 || keys[0].ID != item.want {
 			t.Fatalf("探测选错密钥: %v", err)
 		}
 	}

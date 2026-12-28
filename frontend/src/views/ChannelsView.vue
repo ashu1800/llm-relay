@@ -710,6 +710,7 @@ interface ChannelTestResult {
   model?: string
   upstream_model?: string
   key_id?: number
+  attempted_key_ids?: number[]
   protocol?: string
   reply?: string
   finish_reason?: string
@@ -735,7 +736,7 @@ const testModal = ref({
 })
 
 const testKeyChoices = computed(() => {
-  const list = [{ value: 0, label: '自动（按优先级选启用密钥）' }]
+  const list = [{ value: 0, label: '自动（模型不存在时按优先级换密钥）' }]
   for (const k of testModal.value.keys || []) {
     const id = Number(k.id) || 0
     if (id <= 0) continue
@@ -825,8 +826,10 @@ async function runTest() {
       model: m.model,
       prompt: m.prompt.trim()
     })
-    const tested = m.keys.find(k => k.id === res.key_id)
-    const detail = [tested?.name, protocolLabel(res.protocol || tested?.protocol || row.protocol)].filter(Boolean).join(' · ')
+    const keyName = (id: number) => m.keys.find(k => k.id === id)?.name || `#${id}`
+    const ids = res.attempted_key_ids || (res.key_id ? [res.key_id] : [])
+    const detail = [ids.map(keyName).join(' → '), protocolLabel(res.protocol || row.protocol)].filter(Boolean).join(' · ')
+    const modelDetail = '模型：' + (res.model || '-') + (res.upstream_model && res.upstream_model !== res.model ? ' → ' + res.upstream_model : '')
     // 停用的渠道也允许测：排查与「先调好再启用」都要用到。
     // 但必须说清楚这次成功不等于已经生效，否则会以为改完就能用了
     const disabledHint = row.enabled ? null : '这条渠道当前是停用状态，测通也不会参与路由；要让它生效请点「启用」'
@@ -836,7 +839,7 @@ async function runTest() {
         title: row.name + ' 连通正常（' + res.latency_ms + ' ms）',
         content: h('div', [
           h('div', '上游：' + detail),
-          h('div', '模型：' + (res.model || '-') + (res.upstream_model && res.upstream_model !== res.model ? ' → ' + res.upstream_model : '')),
+          h('div', modelDetail),
           h('div', res.reply
             ? '回复：' + res.reply
             // 正文为空时把 finish_reason 带出来：length = 输出预算被思考吃光,
@@ -852,7 +855,7 @@ async function runTest() {
       latestPings.value[row.id] = { latency: 0, ok: false }
       modal.error({
         title: row.name + ' 连通失败' + (res.status_code ? '（HTTP ' + res.status_code + '）' : ''),
-        content: h('div', [h('div', '上游：' + detail), h('div', res.error || '未知错误')]),
+        content: h('div', [h('div', '上游：' + detail), h('div', modelDetail), h('div', res.error || '未知错误')]),
         width: modalWidth(560)
       })
     }
@@ -1534,7 +1537,7 @@ onMounted(async () => {
             :options="testKeyChoices"
             :loading="testModal.loadingModels"
             :disabled="testModal.loadingModels || testingId !== 0"
-            placeholder="自动（按优先级选启用密钥）"
+            placeholder="自动（模型不存在时按优先级换密钥）"
             aria-label="测试使用的上游密钥"
             @update:value="(v: any) => applyTestKey(Number(v) || 0)"
           />

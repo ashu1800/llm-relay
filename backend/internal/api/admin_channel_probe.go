@@ -69,14 +69,9 @@ func (s *Server) testChannel(c *gin.Context) {
 	}
 
 	// 可手动测试已停用渠道或显式选中的停用凭据，但始终遵守模型范围。
-	binding, ck, err := pickTestBinding(db, id, p.KeyID, strings.TrimSpace(p.Model))
+	binding, keys, err := pickTestBinding(db, id, p.KeyID, strings.TrimSpace(p.Model))
 	if err != nil {
 		writeChannelError(c, err)
-		return
-	}
-	plain, err := s.deps.Cipher.Decrypt(ck.APIKeyEnc)
-	if err != nil {
-		writeUpstreamError(c, 500, "渠道密钥解密失败，请重新填写 API Key", "internal_error")
 		return
 	}
 	prompt := strings.TrimSpace(p.Prompt)
@@ -90,65 +85,90 @@ func (s *Server) testChannel(c *gin.Context) {
 		"stream":     false,
 	})
 
-	cand := relay.Candidate{Channel: ch, ChannelKeyProtocol: ck.Protocol, ChannelKeyID: ck.ID, ChannelKeyName: ck.Name, Binding: binding, APIKeyPlain: plain, Available: true}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), channelTestTimeout)
 	defer cancel()
 
 	start := time.Now()
-	att, err := s.deps.Service.Probe(ctx, cand, body)
-	latency := int(time.Since(start).Milliseconds())
+	var attempted []uint
+	for i, ck := range keys {
+		plain, err := s.deps.Cipher.Decrypt(ck.APIKeyEnc)
+		if err != nil {
+			writeUpstreamError(c, 500, "渠道密钥解密失败，请重新填写 API Key", "internal_error")
+			return
+		}
+		cand := relay.Candidate{Channel: ch, ChannelKeyProtocol: ck.Protocol, ChannelKeyID: ck.ID, ChannelKeyName: ck.Name, Binding: binding, APIKeyPlain: plain, Available: true}
+		attempted = append(attempted, ck.ID)
+		att, err := s.deps.Service.Probe(ctx, cand, body)
+		// 只在上游明确表示该凭据没有此模型时换下一把，不掩盖鉴权、限流等错误。
+		// 所有尝试共用一个超时；手动指定时 keys 只有一项。
+		if err == nil && i+1 < len(keys) && ctx.Err() == nil && probeModelNotFound(att) {
+			continue
+		}
+		latency := int(time.Since(start).Milliseconds())
 
-	if err != nil {
-		msg := redactChannelSecret(err.Error(), plain)
-		s.recordChannelTest(db, ck, false, msg)
-		c.JSON(http.StatusOK, gin.H{
-			"ok": false, "latency_ms": latency, "model": binding.PublicName, "key_id": ck.ID, "protocol": cand.UpstreamProtocol(),
-			"error": msg,
-		})
+		result := gin.H{
+			"latency_ms": latency, "model": binding.PublicName, "upstream_model": binding.UpstreamName,
+			"key_id": ck.ID, "protocol": cand.UpstreamProtocol(), "attempted_key_ids": attempted,
+		}
+		if att != nil && att.Stream != nil {
+			defer att.Stream.Close()
+		}
+		ok := err == nil && !att.Retryable()
+		result["ok"] = ok
+		if err == nil {
+			result["status_code"] = att.StatusCode
+		}
+		var msg string
+		switch {
+		case err != nil:
+			msg = redactChannelSecret(err.Error(), plain)
+		case !ok:
+			msg = redactChannelSecret(summarizeUpstreamError(att.Body), plain)
+		default:
+			reply, finish := probeReply(att, cand.UpstreamProtocol())
+			result["reply"] = redactChannelSecret(reply, plain)
+			result["finish_reason"] = redactChannelSecret(finish, plain)
+		}
+		if !ok {
+			result["error"] = msg
+		}
+		s.recordChannelTest(db, ck, ok, msg)
+		c.JSON(http.StatusOK, result)
 		return
 	}
-	// 上游可能无视 stream:false 直接回 SSE（转发器无条件带 Accept: text/event-stream）：
-	// 那种情况下正文在 Stream 里，Body 是空的。不关会让连接无法复用、FD 悬挂
-	if att.Stream != nil {
-		defer att.Stream.Close()
-	}
-	if att.StatusCode >= 400 {
-		// 上游的错误体是排障的关键信息（密钥错、模型名不存在、余额不足
-		// 都靠它区分），截断后原样回给用户
-		msg := redactChannelSecret(summarizeUpstreamError(att.Body), plain)
-		s.recordChannelTest(db, ck, false, msg)
-		c.JSON(http.StatusOK, gin.H{
-			"ok": false, "status_code": att.StatusCode, "latency_ms": latency,
-			"model": binding.PublicName, "key_id": ck.ID, "protocol": cand.UpstreamProtocol(), "error": msg,
-		})
-		return
-	}
+}
 
-	// 上游可能无视 stream:false 直接回 SSE（转发器无条件带 Accept: text/event-stream）：
-	// 那种情况下正文在 Stream 里，Body 是空的 —— 不解析的话「明明通了却什么内容
-	// 都显示不出来」。读取（读完即弃，不关连接的话 FD 会悬挂）。
-	var reply, finishReason string
+func probeModelNotFound(att *relay.Attempt) bool {
+	if att.StatusCode < 400 || att.StatusCode == http.StatusUnauthorized || att.StatusCode == http.StatusForbidden || att.StatusCode == http.StatusTooManyRequests {
+		return false
+	}
+	var payload struct {
+		Error struct {
+			Code string `json:"code"`
+			Type string `json:"type"`
+		} `json:"error"`
+	}
+	return json.Unmarshal(att.Body, &payload) == nil &&
+		(payload.Error.Code == "model_not_found" || payload.Error.Type == "model_not_found")
+}
+
+func probeReply(att *relay.Attempt, protocol string) (string, string) {
+	// 即使请求声明 stream:false，上游也可能返回 SSE。
 	if att.Stream != nil {
-		reply, finishReason = readReplyFromStream(att.Stream)
-	} else if cand.UpstreamProtocol() == model.ProtocolEmbeddings {
+		return readReplyFromStream(att.Stream)
+	}
+	if protocol == model.ProtocolEmbeddings {
 		var result struct {
 			Data []struct {
 				Embedding []float64 `json:"embedding"`
 			} `json:"data"`
 		}
 		if json.Unmarshal(att.Body, &result) == nil && len(result.Data) > 0 && len(result.Data[0].Embedding) > 0 {
-			reply = fmt.Sprintf("返回 %d 维向量", len(result.Data[0].Embedding))
+			return fmt.Sprintf("返回 %d 维向量", len(result.Data[0].Embedding)), ""
 		}
-	} else {
-		reply, finishReason = extractReply(att.Body)
+		return "", ""
 	}
-
-	s.recordChannelTest(db, ck, true, "")
-	c.JSON(http.StatusOK, gin.H{
-		"ok": true, "status_code": att.StatusCode, "latency_ms": latency,
-		"model": binding.PublicName, "key_id": ck.ID, "protocol": cand.UpstreamProtocol(), "upstream_model": binding.UpstreamName,
-		"reply": redactChannelSecret(reply, plain), "finish_reason": redactChannelSecret(finishReason, plain),
-	})
+	return extractReply(att.Body)
 }
 
 // readReplyFromStream 从「上游以流式传输回的响应体」里拼出正文。
@@ -242,7 +262,7 @@ func redactChannelSecret(msg, key string) string {
 }
 
 // 自动测试按优先级选择覆盖指定模型的启用密钥；没有指定模型则从该密钥范围内选。
-func pickTestBinding(db *gorm.DB, channelID, keyID uint, name string) (model.ChannelModel, model.ChannelKey, error) {
+func pickTestBinding(db *gorm.DB, channelID, keyID uint, name string) (model.ChannelModel, []model.ChannelKey, error) {
 	var b model.ChannelModel
 	var keys []model.ChannelKey
 	q := db.Where("channel_id = ? AND jsonb_typeof(models) = 'array'", channelID)
@@ -252,10 +272,10 @@ func pickTestBinding(db *gorm.DB, channelID, keyID uint, name string) (model.Cha
 		q = q.Where("enabled = true")
 	}
 	if err := q.Order("priority,id").Find(&keys).Error; err != nil {
-		return b, model.ChannelKey{}, err
+		return b, nil, err
 	}
 	if len(keys) == 0 && keyID != 0 {
-		return b, model.ChannelKey{}, gorm.ErrRecordNotFound
+		return b, nil, gorm.ErrRecordNotFound
 	}
 	var bindings []model.ChannelModel
 	q = db.Where("channel_id = ? AND enabled = true", channelID)
@@ -263,16 +283,27 @@ func pickTestBinding(db *gorm.DB, channelID, keyID uint, name string) (model.Cha
 		q = q.Where("public_name = ?", name)
 	}
 	if err := q.Order("id").Find(&bindings).Error; err != nil {
-		return b, model.ChannelKey{}, err
+		return b, nil, err
 	}
+	// 未指定模型时，按首把可用凭据确定模型，后续只换凭据，不换模型。
+	var matched []model.ChannelKey
 	for _, k := range keys {
-		for _, row := range bindings {
-			if modelAllowed(k.Models, row.PublicName) {
-				return row, k, nil
+		if len(matched) == 0 {
+			for _, row := range bindings {
+				if modelAllowed(k.Models, row.PublicName) {
+					b = row
+					matched = append(matched, k)
+					break
+				}
 			}
+		} else if modelAllowed(k.Models, b.PublicName) {
+			matched = append(matched, k)
 		}
 	}
-	return b, model.ChannelKey{}, channelInputError("所选密钥没有匹配的启用模型，请检查渠道模型列表和密钥范围")
+	if len(matched) > 0 {
+		return b, matched, nil
+	}
+	return b, nil, channelInputError("所选密钥没有匹配的启用模型，请检查渠道模型列表和密钥范围")
 }
 
 // recordChannelTest 把结果写回渠道的健康状态，列表里的「状态」列随之更新。
