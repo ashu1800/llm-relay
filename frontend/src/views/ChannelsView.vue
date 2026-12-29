@@ -333,107 +333,6 @@ function bindingRows(items: ChannelBinding[]): WhitelistRow[] {
   }))
 }
 
-interface UpstreamPreset {
-  name: string
-  label: string
-  protocol: string
-  base_url: string
-  icon: string
-  models: { public_name: string; upstream_name: string }[]
-}
-
-const UPSTREAM_PRESETS: UpstreamPreset[] = [
-  {
-    name: 'DeepSeek 官方',
-    label: 'DeepSeek 官方',
-    protocol: 'openai-chat',
-    base_url: 'https://api.deepseek.com/v1',
-    icon: 'https://api.deepseek.com/favicon.ico',
-    models: [
-      { public_name: 'deepseek-chat', upstream_name: 'deepseek-chat' },
-      { public_name: 'deepseek-reasoner', upstream_name: 'deepseek-reasoner' }
-    ]
-  },
-  {
-    name: 'SiliconFlow 硅基流动',
-    label: '硅基流动',
-    protocol: 'openai-chat',
-    base_url: 'https://api.siliconflow.cn/v1',
-    icon: 'https://siliconflow.cn/favicon.ico',
-    models: [
-      { public_name: 'deepseek-ai/DeepSeek-V3', upstream_name: 'deepseek-ai/DeepSeek-V3' },
-      { public_name: 'deepseek-ai/DeepSeek-R1', upstream_name: 'deepseek-ai/DeepSeek-R1' },
-      { public_name: 'Qwen/Qwen2.5-72B-Instruct', upstream_name: 'Qwen/Qwen2.5-72B-Instruct' }
-    ]
-  },
-  {
-    name: 'Google Gemini',
-    label: 'Google Gemini',
-    protocol: 'gemini-generateContent',
-    base_url: 'https://generativelanguage.googleapis.com',
-    icon: 'https://www.gstatic.com/lamda/images/favicon_v1_150160cddff7f294ce30.svg',
-    models: [
-      { public_name: 'gemini-2.5-pro', upstream_name: 'gemini-2.5-pro' },
-      { public_name: 'gemini-2.5-flash', upstream_name: 'gemini-2.5-flash' }
-    ]
-  },
-  {
-    name: 'OpenRouter',
-    label: 'OpenRouter',
-    protocol: 'openai-chat',
-    base_url: 'https://openrouter.ai/api/v1',
-    icon: 'https://openrouter.ai/favicon.ico',
-    models: [
-      { public_name: 'deepseek/deepseek-r1', upstream_name: 'deepseek/deepseek-r1' },
-      { public_name: 'anthropic/claude-3.7-sonnet', upstream_name: 'anthropic/claude-3.7-sonnet' }
-    ]
-  },
-  {
-    name: 'OpenAI 官方',
-    label: 'OpenAI 官方',
-    protocol: 'openai-chat',
-    base_url: 'https://api.openai.com/v1',
-    icon: 'https://openai.com/favicon.ico',
-    models: [
-      { public_name: 'gpt-4o', upstream_name: 'gpt-4o' },
-      { public_name: 'gpt-4o-mini', upstream_name: 'gpt-4o-mini' },
-      { public_name: 'o3-mini', upstream_name: 'o3-mini' }
-    ]
-  },
-  {
-    name: 'Anthropic 官方',
-    label: 'Anthropic 官方',
-    protocol: 'anthropic-messages',
-    base_url: 'https://api.anthropic.com',
-    icon: 'https://anthropic.com/favicon.ico',
-    models: [
-      { public_name: 'claude-3-7-sonnet-20250219', upstream_name: 'claude-3-7-sonnet-20250219' },
-      { public_name: 'claude-3-5-haiku-20241022', upstream_name: 'claude-3-5-haiku-20241022' }
-    ]
-  }
-]
-
-function applyUpstreamPreset(p: UpstreamPreset) {
-  if (!form.name || form.name === '新渠道' || UPSTREAM_PRESETS.some(item => item.name === form.name)) {
-    form.name = p.name
-  }
-  // 模板里的协议只作为当前每把密钥的预填协议写入各密钥，不再存到渠道级「默认协议」
-  for (const k of form.keys) {
-    k.protocol = p.protocol
-  }
-  form.base_url = p.base_url
-  if (p.icon) form.icon = p.icon
-  if (p.models && p.models.length > 0) {
-    form.models = p.models.map((m) => ({
-      public_name: m.public_name,
-      upstream_name: m.upstream_name,
-      enabled: true,
-      ...emptyRate()
-    }))
-  }
-  message.success(`已应用「${p.name}」模板配置`)
-}
-
 function onBaseUrlBlur() {
   let u = form.base_url.trim()
   if (!u) return
@@ -1394,10 +1293,6 @@ onMounted(async () => {
                 :loading="testingId === editing.id" :disabled="testingId !== 0 && testingId !== editing.id"
                 @click="openTest(editing)"><ThunderboltOutlined />测试已保存配置</a-button>
             </template>
-            <a-select v-else class="preset-select" placeholder="从模板填入" aria-label="选择上游模板"
-              :value="null" :dropdown-match-select-width="false"
-              :options="UPSTREAM_PRESETS.map((p, i) => ({ value: i, label: p.label }))"
-              @select="(i: unknown) => applyUpstreamPreset(UPSTREAM_PRESETS[Number(i)])" />
           </header>
           <div class="base-fields">
             <a-form-item label="渠道名称" name="name">
@@ -1608,8 +1503,7 @@ onMounted(async () => {
 .basics-heading { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; min-height: 32px; flex-wrap: wrap; }
 .basics-heading h3 { margin: 0; font-size: var(--font-size-panel); font-weight: 600; color: var(--color-text); }
 .channel-anchor-id { font-size: var(--font-size-sm); color: var(--color-text-secondary); }
-.live-probe-btn, .preset-select { margin-left: auto; }
-.preset-select { width: 152px; }
+.live-probe-btn { margin-left: auto; }
 /* 基础配置四列一行：名称 / 上游地址 / 出站代理 / 并发上限。
    窄屏（≤768px）回退为两列堆叠（代理占左列、并发上限占右列）。 */
 .base-fields {
