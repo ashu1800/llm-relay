@@ -201,8 +201,8 @@ type RelayRequest struct {
 	// 2026-10-26 的破坏性重构一起移除，路由范围改由密钥的每模型渠道路由
 	// 决定 —— 那个字段连同它的解析链路一并删掉了。
 	AllowedChannels []uint
-	// RequireProtocols 限定候选凭据的实际出站协议（直通端点用，见 CandidateQuery）。
-	// 凭据级协议非空时覆盖渠道协议，空串跟随渠道。
+	// RequireProtocols 限定候选凭据的实际出站协议（直通端点用，见 CandidateQuery），
+	// 只看凭据自己的 protocol。
 	RequireProtocols []string
 	// Direct 标记这是一次「直通」请求（图像/音频端点，2026-11 P2）：
 	// 请求体**不经过** OpenAI Chat 归一化，响应也**不经过**协议转换 ——

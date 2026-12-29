@@ -154,12 +154,22 @@ func (s *Server) resetKeyCooldowns(ids []uint) {
 }
 
 // 渠道整表、旧版单密钥及只修改模型列表的入口共用同一份校验。
-func (s *Server) syncChannelKeys(tx *gorm.DB, id uint, payload *[]channelKeyPayload, legacy string, reset *[]uint) error {
+// legacyProto 只在用旧版单密钥 api_key 语法新建默认密钥时兜底使用（非空时）；
+// 已存在的密钥在只改模型范围或部分字段时保留其自身协议。
+func (s *Server) syncChannelKeys(tx *gorm.DB, id uint, payload *[]channelKeyPayload, legacy, legacyProto string, reset *[]uint) error {
 	var keys []model.ChannelKey
 	if err := tx.Where("channel_id = ?", id).Order("priority,id").Find(&keys).Error; err != nil {
 		return err
 	}
 	legacy = strings.TrimSpace(legacy)
+	legacyProto = strings.TrimSpace(legacyProto)
+	legacyProtoPtr := func() *string {
+		if legacyProto == "" {
+			return nil
+		}
+		p := legacyProto
+		return &p
+	}
 	var items []channelKeyPayload
 	switch {
 	case payload != nil:
@@ -172,12 +182,12 @@ func (s *Server) syncChannelKeys(tx *gorm.DB, id uint, payload *[]channelKeyPayl
 			return channelInputError("渠道缺少凭据，请添加密钥或显式选择免密")
 		}
 		name := "默认密钥"
-		items = []channelKeyPayload{{Name: &name, APIKey: legacy, Models: model.StringList{}}}
+		items = []channelKeyPayload{{Name: &name, APIKey: legacy, Protocol: legacyProtoPtr(), Models: model.StringList{}}}
 	case legacy != "":
 		if len(keys) != 1 {
 			return channelInputError("渠道有多把密钥，请指定要修改的密钥")
 		}
-		items = []channelKeyPayload{{ID: keys[0].ID, APIKey: legacy}}
+		items = []channelKeyPayload{{ID: keys[0].ID, APIKey: legacy, Protocol: legacyProtoPtr()}}
 	default:
 		for _, k := range keys {
 			items = append(items, channelKeyPayload{ID: k.ID})
@@ -196,9 +206,14 @@ func (s *Server) buildChannelKey(k model.ChannelKey, p channelKeyPayload, allowe
 	}
 	if p.Protocol != nil {
 		k.Protocol = strings.TrimSpace(*p.Protocol)
-		if !model.ValidChannelKeyProtocol(k.Protocol) {
-			return k, channelInputError("不支持的密钥上游协议")
+	}
+	// 协议由每把上游密钥显式指定，不再允许空串「跟随渠道」。
+	// 已存在的密钥若传入 protocol="" 也一律拒绝（客户端必须先读取再改）。
+	if !model.ValidChannelKeyProtocol(k.Protocol) {
+		if strings.TrimSpace(k.Protocol) == "" {
+			return k, channelInputError("请为密钥选择上游协议")
 		}
+		return k, channelInputError("不支持的密钥上游协议")
 	}
 	if p.Enabled != nil {
 		k.Enabled = *p.Enabled

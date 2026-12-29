@@ -31,8 +31,9 @@ func TestForwarderRefusesToFallBackToDirect(t *testing.T) {
 	})
 
 	cand := Candidate{
-		Channel: model.Channel{BaseURL: up.URL, Protocol: model.ProtocolOpenAIChat, ProxyID: 7},
-		Binding: model.ChannelModel{PublicName: "m", UpstreamName: "m"},
+		Channel:            model.Channel{BaseURL: up.URL, ProxyID: 7},
+		ChannelKeyProtocol: model.ProtocolOpenAIChat,
+		Binding:            model.ChannelModel{PublicName: "m", UpstreamName: "m"},
 	}
 	_, err := f.Do(context.Background(), cand, "/v1/chat/completions",
 		[]byte(`{"model":"m","messages":[]}`), http.Header{}, false, false, false)

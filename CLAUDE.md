@@ -44,7 +44,7 @@ make build-embed             # 先构建前端、拷贝到 backend/internal/web/
   Responses 入站惰性归一化（原生 Responses 候选直接吃 InboundBody 直通，非 Responses 候选才调用 BuildChatBody）
   → 密钥鉴权 + 模型白名单 + 每模型渠道路由解析 + 调用密钥可选的 UpstreamProtocol 严格过滤（api/relay_handler.go、api/admin.go 的 KeyRoutesOf）
   → 全局并发闸门 → relay.Service.Relay（候选链 = 密钥指定的有序渠道 + 符合 RequireProtocols 的凭据，跨凭据故障转移）
-  → convert.UpstreamRequest 按候选 UpstreamProtocol()（凭据 protocol 非空覆盖渠道 protocol）转上游格式；
+  → convert.UpstreamRequest 按候选 UpstreamProtocol()（即每把上游密钥自己的 channel_keys.protocol，必填）转上游格式；
     入站与候选实际协议同为 openai-responses 时走原生直通（不转 Chat、不注入 stream_options）→ 上游
   → 原生直通响应原样回传；其余对话响应经 Translator 转回入站协议 → 写回客户端
   → finalizeLog（定价快照 + 上游凭据 ID/名称 + ProtocolPassthrough + 报文留存 + 异步落库）

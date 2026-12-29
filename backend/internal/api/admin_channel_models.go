@@ -56,10 +56,15 @@ func (s *Server) discoverChannelModels(c *gin.Context) {
 		writeUpstreamError(c, 500, "渠道密钥解密失败，请重新填写 API Key", "internal_error")
 		return
 	}
-	s.fetchDiscoveredChannelModels(c, ch.BaseURL, model.EffectiveChannelProtocol(ch.Protocol, ck.Protocol), key, ch.ProxyID)
+	if !model.ValidChannelKeyProtocol(ck.Protocol) {
+		writeUpstreamError(c, http.StatusBadRequest, "该密钥未设置有效的上游协议，请先选择协议", "invalid_request_error")
+		return
+	}
+	s.fetchDiscoveredChannelModels(c, ch.BaseURL, ck.Protocol, key, ch.ProxyID)
 }
 
 // discoverUnsavedChannelModels 从新建渠道表单探测模型列表，不落库。
+// 探测的是某把指定密钥的连接：协议必须随这把密钥显式传入，不再接受渠道默认协议。
 // 代理只能引用已经存在的代理配置；渠道本身仍然不会被创建。
 func (s *Server) discoverUnsavedChannelModels(c *gin.Context) {
 	var p struct {
@@ -74,6 +79,11 @@ func (s *Server) discoverUnsavedChannelModels(c *gin.Context) {
 	}
 	if strings.TrimSpace(p.BaseURL) == "" {
 		writeUpstreamError(c, http.StatusBadRequest, "渠道上游地址为空", "invalid_request_error")
+		return
+	}
+	p.Protocol = strings.TrimSpace(p.Protocol)
+	if !model.ValidChannelKeyProtocol(p.Protocol) {
+		writeUpstreamError(c, http.StatusBadRequest, "请指定用于模型发现的密钥上游协议", "invalid_request_error")
 		return
 	}
 	s.fetchDiscoveredChannelModels(c, p.BaseURL, p.Protocol, p.APIKey, p.ProxyID)

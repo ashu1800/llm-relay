@@ -23,6 +23,7 @@ import { modalWidth } from '@/utils/modalWidth'
 import { useDirtyClose } from '@/composables/useDirtyClose'
 import ChannelRateEditor, { emptyRate, hasRate, rateSummary } from './ChannelRateEditor.vue'
 import { api } from '@/api/client'
+import { PROTOCOLS } from '@/api/types'
 import { type ChannelKeyDraft, planModelDiscover } from './channelKeys'
 
 // 这是纯展示型编辑器：数据的保存方式由父组件决定 ——
@@ -33,10 +34,9 @@ const props = defineProps<{
   channelId?: number
   /** 渠道表单里的多密钥草稿：探测必须选具体凭据，不能隐式取第一把 */
   keys?: ChannelKeyDraft[]
-  /** 表单里的上游连接参数（POST /channels/models/discover 用） */
+  /** 表单里的上游连接参数（POST /channels/models/discover 用；协议取所选密钥自己的 protocol） */
   discoverConfig?: {
     base_url: string
-    protocol: string
     proxy_id: number
   }
   /** 已保存渠道且地址/协议/代理未改（GET ?key_id= 保存凭据的前提） */
@@ -60,7 +60,8 @@ const keyChoices = computed(() => (props.keys || []).map((k, i) => ({
 
 function keyChoiceLabel(k: ChannelKeyDraft, index: number): string {
   const name = (k.name || '').trim() || `密钥 ${index + 1}`
-  const parts = [name]
+  const protoLabel = PROTOCOLS.find((p) => p.value === k.protocol)?.label || '未选协议'
+  const parts = [name, protoLabel]
   if (k.enabled === false) parts.push('停用')
   if ((Number(k.cooldown_ms) || 0) > 0) parts.push('加载时冷却 ' + Math.ceil(Number(k.cooldown_ms) / 1000) + 's')
   return parts.join(' · ')
@@ -81,7 +82,7 @@ async function openFetchModels() {
   const plan = planModelDiscover({
     channelId: props.channelId || 0,
     matchSaved: !!props.savedConfigUnchanged,
-    config: cfg ? { base_url: cfg.base_url, protocol: cfg.protocol, proxy_id: cfg.proxy_id || 0 } : null,
+    config: cfg ? { base_url: cfg.base_url, proxy_id: cfg.proxy_id || 0 } : null,
     key
   })
   if (plan.kind === 'error') {

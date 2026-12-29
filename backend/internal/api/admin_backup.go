@@ -413,9 +413,17 @@ func (s *Server) importConfig(c *gin.Context) {
 	// 只有新建渠道才接收备份里的白名单与渠道凭据。同名渠道是「本机正在用的配置」，
 	// 往上追加白名单或密钥会静默改写本机渠道/密钥的权限范围。
 	createdChannelByOldID := map[uint]uint{}
+	// srcProtocolByOldID 只用于兼容导入带 protocol="" 的旧备份：当时「跟随渠道」
+	// 在导出那一刻的含义就是备份里渠道 protocol 字段的值，导入时一次性固化。
+	srcProtocolByOldID := map[uint]string{}
 	createdChannelIDs := make([]uint, 0, len(b.Channels))
 	for i := range b.Channels {
 		rawCh := b.Channels[i]
+		proto := strings.TrimSpace(rawCh.Channel.Protocol)
+		if !model.ValidChannelKeyProtocol(proto) {
+			proto = model.ProtocolOpenAIChat
+		}
+		srcProtocolByOldID[rawCh.ID] = proto
 		ch := rawCh.Channel
 		// v1 的单密钥暂存在 rawCh.APIKeyEnc/Hint；渠道落库前先不镜像旧列，
 		// 稍后只用于生成默认渠道凭据。
@@ -542,7 +550,7 @@ func (s *Server) importConfig(c *gin.Context) {
 				continue
 			}
 			k := model.ChannelKey{
-				ChannelID: newID, Name: "默认密钥",
+				ChannelID: newID, Name: "默认密钥", Protocol: srcProtocolByOldID[ce.ID],
 				APIKeyEnc: ce.APIKeyEnc, APIKeyHint: ce.Channel.APIKeyHint,
 				Enabled: true, Priority: 0, Models: model.StringList{},
 			}
@@ -585,6 +593,17 @@ func (s *Server) importConfig(c *gin.Context) {
 			k.APIKeyEnc = ke.APIKeyEnc
 			k.ID = 0
 			k.ChannelID = newID
+			// 旧备份里 protocol 为空表示当时「跟随渠道」：导入时按备份里的渠道协议固化，
+			// 落库后即为这把密钥自己的固定协议，不再跟随目标机任何渠道字段。
+			if strings.TrimSpace(k.Protocol) == "" {
+				proto := srcProtocolByOldID[ke.ChannelID]
+				if !model.ValidChannelKeyProtocol(proto) {
+					proto = model.ProtocolOpenAIChat
+				}
+				k.Protocol = proto
+				report.Warnings = append(report.Warnings,
+					"渠道凭据 "+strings.TrimSpace(k.Name)+" 协议为空（旧版跟随渠道），已固化为 "+proto)
+			}
 			if err := normalizeImportedChannelKey(&k, channelModelNames[newID], validateBlob); err != nil {
 				report.Warnings = append(report.Warnings,
 					"渠道凭据 "+strings.TrimSpace(k.Name)+" 校验失败，已跳过: "+err.Error())

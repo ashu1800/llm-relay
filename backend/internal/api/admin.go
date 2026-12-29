@@ -457,8 +457,18 @@ func (s *Server) createChannel(c *gin.Context) {
 		writeUpstreamError(c, http.StatusBadRequest, "name 与 base_url 必填", "invalid_request_error")
 		return
 	}
-	if p.Protocol == "" {
-		p.Protocol = model.ProtocolOpenAIChat
+	// 渠道级「默认上游协议」已取消：顶层 protocol 仅在兼容旧调用方
+	// （未带 keys 时的免密默认密钥或旧 api_key 单密钥语法）时作为那把密钥的协议。
+	// 显式提交 keys 时只看每把密钥自己的 protocol，不校验顶层 protocol。
+	legacyCompatProto := model.ProtocolOpenAIChat
+	if p.Keys == nil || strings.TrimSpace(p.APIKey) != "" {
+		if strings.TrimSpace(p.Protocol) != "" {
+			legacyCompatProto = strings.TrimSpace(p.Protocol)
+		}
+		if !model.ValidChannelKeyProtocol(legacyCompatProto) {
+			writeUpstreamError(c, http.StatusBadRequest, "不支持的密钥上游协议", "invalid_request_error")
+			return
+		}
 	}
 	p.ExtraConf = stripDefaultModelMapping(p.ExtraConf)
 	// 代理存在性在这里校验：填一个不存在的 id，转发时才发现的话，
@@ -487,7 +497,7 @@ func (s *Server) createChannel(c *gin.Context) {
 	}
 	ch := model.Channel{
 		Name:     p.Name,
-		Protocol: p.Protocol, BaseURL: strings.TrimRight(strings.TrimSpace(p.BaseURL), "/"),
+		Protocol: legacyCompatProto, BaseURL: strings.TrimRight(strings.TrimSpace(p.BaseURL), "/"),
 		Currency: model.CurrencyUSD,
 		Slots:    p.Slots,
 		Enabled:  enabled, MonitorType: orDefault(p.Monitor, "none"),
@@ -512,11 +522,13 @@ func (s *Server) createChannel(c *gin.Context) {
 			}
 		}
 		// 兼容旧版新建渠道时留空 API Key 表示免密。更新路径不能隐式创建免密凭据。
+		// 免密密钥也必须有显式协议：优先取每把 key 自己的 protocol（未传时取 p.Protocol）。
 		if p.Keys == nil && strings.TrimSpace(p.APIKey) == "" {
 			name := "默认密钥"
-			p.Keys = &[]channelKeyPayload{{Name: &name, NoAuth: true, Models: model.StringList{}}}
+			proto := legacyCompatProto
+			p.Keys = &[]channelKeyPayload{{Name: &name, Protocol: &proto, NoAuth: true, Models: model.StringList{}}}
 		}
-		return s.syncChannelKeys(tx, ch.ID, p.Keys, p.APIKey, nil)
+		return s.syncChannelKeys(tx, ch.ID, p.Keys, p.APIKey, legacyCompatProto, nil)
 	}); err != nil {
 		writeChannelError(c, err)
 		return
@@ -543,8 +555,16 @@ func (s *Server) updateChannel(c *gin.Context) {
 	if p.BaseURL != "" {
 		updates["base_url"] = strings.TrimRight(p.BaseURL, "/")
 	}
-	if p.Protocol != "" {
-		updates["protocol"] = p.Protocol
+	// 渠道级「默认上游协议」已取消：即使旧版前端或旧脚本仍提交 protocol，
+	// 也不写 channels.protocol（更不修改已有密钥的协议）。只有同时走旧
+	// api_key 单密钥语法时，p.Protocol 才作为目标密钥的新协议传入。
+	legacyProto := ""
+	if strings.TrimSpace(p.APIKey) != "" {
+		legacyProto = strings.TrimSpace(p.Protocol)
+		if legacyProto != "" && !model.ValidChannelKeyProtocol(legacyProto) {
+			writeUpstreamError(c, http.StatusBadRequest, "不支持的密钥上游协议", "invalid_request_error")
+			return
+		}
 	}
 	if p.ProxyID != nil {
 		if err := checkProxyExists(s, *p.ProxyID); err != nil {
@@ -595,7 +615,7 @@ func (s *Server) updateChannel(c *gin.Context) {
 			}
 		}
 		if p.Keys != nil || p.Models != nil || strings.TrimSpace(p.APIKey) != "" {
-			return s.syncChannelKeys(tx, id, p.Keys, p.APIKey, &reset)
+			return s.syncChannelKeys(tx, id, p.Keys, p.APIKey, legacyProto, &reset)
 		}
 		return nil
 	})
@@ -784,7 +804,7 @@ func (s *Server) replaceChannelModelsAPI(c *gin.Context) {
 		if err := replaceChannelModels(tx, id, items); err != nil {
 			return err
 		}
-		return s.syncChannelKeys(tx, id, nil, "", nil)
+		return s.syncChannelKeys(tx, id, nil, "", "", nil)
 	}); err != nil {
 		writeChannelError(c, err)
 		return
@@ -882,7 +902,7 @@ func (s *Server) unbindChannelModel(c *gin.Context) {
 		if res.RowsAffected == 0 {
 			return gorm.ErrRecordNotFound
 		}
-		return s.syncChannelKeys(tx, id, nil, "", nil)
+		return s.syncChannelKeys(tx, id, nil, "", "", nil)
 	}); err != nil {
 		writeChannelError(c, err)
 		return

@@ -172,7 +172,6 @@ const editError = ref('')
 
 const form = reactive({
   name: '',
-  protocol: 'openai-chat',
   base_url: '',
   keys: [defaultKeyDraft()] as ChannelKeyDraft[],
   // 出站代理：0 = 直连，所有模型共用
@@ -191,12 +190,13 @@ const proxies = ref<Proxy[]>([])
 
 const showKeyErrors = ref(false)
 const title = computed(() => (editing.value ? '编辑渠道' : '新建渠道'))
-// 表单的地址/协议/代理是否与已保存渠道一致：只有未改时探测才能走 GET ?key_id= 保存凭据
+// 表单的地址/代理是否与已保存渠道一致：只有未改时探测才能走 GET ?key_id= 保存凭据
+// （密钥自身的协议是否改过由 planModelDiscover 按 key.protocol_saved 比对）
 const savedConfigUnchanged = computed(() =>
   !!editing.value &&
   sameUpstreamConfig(
-    { base_url: form.base_url, protocol: form.protocol, proxy_id: form.proxy_id },
-    { base_url: editing.value.base_url, protocol: editing.value.protocol, proxy_id: editing.value.proxy_id }
+    { base_url: form.base_url, proxy_id: form.proxy_id },
+    { base_url: editing.value.base_url, proxy_id: editing.value.proxy_id }
   )
 )
 
@@ -209,10 +209,8 @@ const savedConfigUnchanged = computed(() =>
 //
 // 现在的分工：
 //   · 格式类约束（必填、URL 形态）交给 rules —— 失焦即校验，错误就显示在字段下方；
-//   · 需要跨字段判断的（白名单非空、兜底模型必须在白名单里）留在 save() 里，
-//     它们不是「这个框填错了」，给字段挂红框反而指错了地方；
-//   · 值域固定、不可能为空的（上游协议）只在模板上留 required 星号，
-//     不进 rules —— 详见模板里那两处的注释。
+//   · 需要跨字段判断的（白名单非空、密钥协议必填与模型范围）留在 save() 里，
+//     它们不是「这个框填错了」，给字段挂红框反而指错了地方。
 const formRef = ref<FormInstance>()
 
 // 上游地址的形态：允许 http/https，也允许只写域名（后端会补协议，见 relay 的按协议补全）。
@@ -293,7 +291,6 @@ function openCreate() {
 function blankForm() {
   Object.assign(form, {
     name: '',
-    protocol: 'openai-chat',
     base_url: '',
     keys: [defaultKeyDraft()] as ChannelKeyDraft[],
     proxy_id: 0,
@@ -420,7 +417,10 @@ function applyUpstreamPreset(p: UpstreamPreset) {
   if (!form.name || form.name === '新渠道' || UPSTREAM_PRESETS.some(item => item.name === form.name)) {
     form.name = p.name
   }
-  form.protocol = p.protocol
+  // 模板里的协议只作为当前每把密钥的预填协议写入各密钥，不再存到渠道级「默认协议」
+  for (const k of form.keys) {
+    k.protocol = p.protocol
+  }
   form.base_url = p.base_url
   if (p.icon) form.icon = p.icon
   if (p.models && p.models.length > 0) {
@@ -486,7 +486,6 @@ async function openEdit(row: ChannelRow) {
     }
     editing.value = fresh
     form.name = fresh.name
-    form.protocol = fresh.protocol
     form.base_url = fresh.base_url
     form.proxy_id = fresh.proxy_id || 0
     form.icon = fresh.icon || ''
@@ -572,7 +571,6 @@ async function save() {
     // 中间没有用户操作窗口，多打一次请求换不来更新的数据
     const payload: Record<string, unknown> = {
       name: form.name.trim(),
-      protocol: form.protocol,
       base_url: form.base_url.trim(),
       proxy_id: form.proxy_id || 0,
       // 总是带上：空字符串的语义是「清空图标，回到默认」，
@@ -741,7 +739,7 @@ const testKeyChoices = computed(() => {
     const id = Number(k.id) || 0
     if (id <= 0) continue
     const name = (k.name || '').trim() || '未命名密钥'
-    const parts = [name, protocolLabel(k.protocol || testModal.value.row?.protocol || '')]
+    const parts = [name, protocolLabel(k.protocol)]
     if (k.enabled === false) parts.push('停用')
     if ((Number(k.cooldown_ms) || 0) > 0) {
       parts.push('加载时冷却 ' + Math.ceil(Number(k.cooldown_ms) / 1000) + 's')
@@ -828,7 +826,7 @@ async function runTest() {
     })
     const keyName = (id: number) => m.keys.find(k => k.id === id)?.name || `#${id}`
     const ids = res.attempted_key_ids || (res.key_id ? [res.key_id] : [])
-    const detail = [ids.map(keyName).join(' → '), protocolLabel(res.protocol || row.protocol)].filter(Boolean).join(' · ')
+    const detail = [ids.map(keyName).join(' → '), protocolLabel(res.protocol || '')].filter(Boolean).join(' · ')
     const modelDetail = '模型：' + (res.model || '-') + (res.upstream_model && res.upstream_model !== res.model ? ' → ' + res.upstream_model : '')
     // 停用的渠道也允许测：排查与「先调好再启用」都要用到。
     // 但必须说清楚这次成功不等于已经生效，否则会以为改完就能用了
@@ -984,8 +982,6 @@ async function toggleChannel(row: ChannelRow, next: boolean) {
   }
 }
 
-// protocolLabel 把协议常量显示成选项里的中文/英文名，
-// 列表里直接摊开 anthropic-messages 这种常量对用户没有意义
 function keyCountOf(row: ChannelRow): number {
   return Number(row.key_count) || (row.keys || []).length || 0
 }
@@ -1003,7 +999,7 @@ function keyListTip(row: ChannelRow): string {
   for (const k of keys) {
     const name = (k.name || '').trim() || '未命名密钥'
     const scope = !Array.isArray(k.models) ? '范围无效' : k.models.length ? '限定 ' + (k.models || []).length + ' 个模型' : '全部模型'
-    const parts = [name, protocolLabel(k.protocol || row.protocol), k.enabled === false ? '停用' : '启用', scope]
+    const parts = [name, protocolLabel(k.protocol), k.enabled === false ? '停用' : '启用', scope]
     if ((Number(k.cooldown_ms) || 0) > 0) {
       parts.push('加载时冷却 ' + Math.ceil(Number(k.cooldown_ms) / 1000) + ' 秒')
     }
@@ -1019,10 +1015,12 @@ function modelListTip(row: ChannelRow): string {
 }
 
 function activeProtocols(row: ChannelRow) {
-  const effective = (row.keys || []).filter(k => k.enabled).map(k => k.protocol || row.protocol)
-  return [...new Set(effective.length ? effective : [row.protocol])].map(protocolLabel)
+  const explicit = (row.keys || []).filter(k => k.enabled && k.protocol).map(k => k.protocol)
+  return [...new Set(explicit)].map(protocolLabel)
 }
 
+// protocolLabel 把协议常量显示成选项里的中文/英文名，
+// 列表里直接摊开 anthropic-messages 这种常量对用户没有意义
 function protocolLabel(value: string) {
   return PROTOCOLS.find((p) => p.value === value)?.label ?? value
 }
@@ -1451,19 +1449,10 @@ onMounted(async () => {
                 </div>
               </div>
             </a-form-item>
-            <a-form-item required>
-              <template #label>
-                默认上游协议
-                <a-tooltip title="密钥选择「跟随渠道」时使用此协议。">
-                  <InfoCircleOutlined class="label-hint" />
-                </a-tooltip>
-              </template>
-              <a-select v-model:value="form.protocol" :options="PROTOCOLS" />
-            </a-form-item>
             <a-form-item name="base_url">
               <template #label>
                 上游地址
-                <a-tooltip title="填到 /v1 或只填域名都行，转发时会按所选协议补全路径。">
+                <a-tooltip title="填到 /v1 或只填域名都行，转发时会按每把密钥所选协议补全路径。">
                   <InfoCircleOutlined class="label-hint" />
                 </a-tooltip>
               </template>
@@ -1494,14 +1483,14 @@ onMounted(async () => {
             </a-form-item>
           </div>
         </section>
-        <ChannelKeysEditor v-model="form.keys" :channel-protocol="form.protocol" :show-errors="showKeyErrors"
+        <ChannelKeysEditor v-model="form.keys" :show-errors="showKeyErrors"
           :model-options="form.models.map(m => m.public_name).filter(Boolean)" />
         <section class="channel-models" aria-label="模型列表">
           <ModelWhitelistEditor
             v-model:items="form.models"
             :channel-id="editing?.id"
             :keys="form.keys"
-            :discover-config="{ base_url: form.base_url, protocol: form.protocol, proxy_id: form.proxy_id || 0 }"
+            :discover-config="{ base_url: form.base_url, proxy_id: form.proxy_id || 0 }"
             :saved-config-unchanged="savedConfigUnchanged"
           />
         </section>
@@ -1626,7 +1615,7 @@ onMounted(async () => {
 .live-probe-btn, .preset-select { margin-left: auto; }
 .preset-select { width: 152px; }
 .base-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
-.base-fields > .base-proxy { grid-column: 2; grid-row: 2; margin-right: 132px; }
+.base-fields > .base-proxy { grid-column: 1; grid-row: 2; margin-right: 0; }
 .base-fields > .base-limit { grid-column: 2; grid-row: 2; justify-self: end; width: 120px; }
 @media (max-width: 768px) {
   .base-fields { grid-template-columns: minmax(0, 1fr) 104px; }

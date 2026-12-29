@@ -144,8 +144,9 @@ func TestExemptedByConsensus(t *testing.T) {
 // openAICand 造一条指向指定地址的 OpenAI 协议候选，供转发器测试使用。
 func openAICand(baseURL string) Candidate {
 	return Candidate{
-		Channel: model.Channel{BaseURL: baseURL, Protocol: model.ProtocolOpenAIChat},
-		Binding: model.ChannelModel{UpstreamName: "upstream-model"},
+		Channel:            model.Channel{BaseURL: baseURL},
+		ChannelKeyProtocol: model.ProtocolOpenAIChat,
+		Binding:            model.ChannelModel{UpstreamName: "upstream-model"},
 	}
 }
 

@@ -95,12 +95,22 @@ func makeRelayITBinding(t *testing.T, env *relayPGEnv, channelID uint, publicNam
 
 func makeRelayITKey(t *testing.T, env *relayPGEnv, channelID uint, name, plain string, priority int, models model.StringList, enabled bool) model.ChannelKey {
 	t.Helper()
-	return makeRelayITKeyWithProtocol(t, env, channelID, name, plain, priority, models, enabled, "")
+	// 测试夹具默认取渠道当前 protocol 作为建库时该密钥自己的协议（写入后即固化）。
+	// 运行时代码绝不这样回退；此处只是免去给每个普通用例重复写协议名。
+	var ch model.Channel
+	proto := model.ProtocolOpenAIChat
+	if err := env.db.Select("protocol").First(&ch, channelID).Error; err == nil && ch.Protocol != "" {
+		proto = ch.Protocol
+	}
+	return makeRelayITKeyWithProtocol(t, env, channelID, name, plain, priority, models, enabled, proto)
 }
 
-// makeRelayITKeyWithProtocol 造一把带凭据级出站协议的密钥（protocol 空串 = 跟随渠道）。
+// makeRelayITKeyWithProtocol 造一把显式声明出站协议的密钥（protocol 必填非空）。
 func makeRelayITKeyWithProtocol(t *testing.T, env *relayPGEnv, channelID uint, name, plain string, priority int, models model.StringList, enabled bool, protocol string) model.ChannelKey {
 	t.Helper()
+	if protocol == "" {
+		t.Fatalf("测试夹具必须显式指定密钥协议（%s）", name)
+	}
 	enc := ""
 	if plain != "" {
 		var err error
@@ -132,6 +142,7 @@ func makeRelayITBadCipherKey(t *testing.T, env *relayPGEnv, channelID uint, name
 	}
 	k := model.ChannelKey{
 		ChannelID: channelID, Name: name, APIKeyEnc: enc, Enabled: true,
+		Protocol: model.ProtocolOpenAIChat,
 		Priority: priority, Models: models,
 	}
 	if err := env.db.Create(&k).Error; err != nil {
@@ -528,7 +539,7 @@ func TestRouterCandidatesKeyProtocolFilterPG(t *testing.T) {
 	// 渠道 A 自身协议是 anthropic：同渠道内四把凭据分别「跟随」与覆盖成三种协议。
 	chA := makeRelayITChannelProtocol(t, env, "proto-a", model.ProtocolAnthropic, dummyURL, true)
 	makeRelayITBinding(t, env, chA.ID, modelName, "up-proto")
-	kFollow := makeRelayITKeyWithProtocol(t, env, chA.ID, "p-follow", "sk-p-follow", 1, model.StringList{modelName}, true, "")
+	kFollow := makeRelayITKeyWithProtocol(t, env, chA.ID, "p-ant-explicit", "sk-p-ant", 1, model.StringList{modelName}, true, model.ProtocolAnthropic)
 	kOpen := makeRelayITKeyWithProtocol(t, env, chA.ID, "p-open", "sk-p-open", 2, model.StringList{modelName}, true, model.ProtocolOpenAIChat)
 	kResp := makeRelayITKeyWithProtocol(t, env, chA.ID, "p-resp", "sk-p-resp", 3, model.StringList{modelName}, true, model.ProtocolOpenAIResponses)
 	kGmin := makeRelayITKeyWithProtocol(t, env, chA.ID, "p-gmin", "sk-p-gmin", 4, model.StringList{}, true, model.ProtocolGemini)
@@ -536,7 +547,7 @@ func TestRouterCandidatesKeyProtocolFilterPG(t *testing.T) {
 	// 渠道 B 自身协议 openai-chat：一把跟随渠道、一把覆盖成 anthropic。
 	chB := makeRelayITChannelProtocol(t, env, "proto-b", model.ProtocolOpenAIChat, dummyURL, true)
 	makeRelayITBinding(t, env, chB.ID, modelName, "up-proto")
-	bFollow := makeRelayITKeyWithProtocol(t, env, chB.ID, "b-follow", "sk-b-follow", 1, model.StringList{modelName}, true, "")
+	bFollow := makeRelayITKeyWithProtocol(t, env, chB.ID, "b-chat-explicit", "sk-b-chat", 1, model.StringList{modelName}, true, model.ProtocolOpenAIChat)
 	bAnt := makeRelayITKeyWithProtocol(t, env, chB.ID, "b-ant", "sk-b-ant", 2, model.StringList{modelName}, true, model.ProtocolAnthropic)
 
 	router := NewRouter(env.db, env.cipher)
@@ -691,6 +702,24 @@ func TestRouterCandidatesKeyProtocolFilterPG(t *testing.T) {
 	if !strings.Contains(hint, modelName) {
 		t.Errorf("限定 gemini（有 pH-gmin）应列出模型，实际提示 %q", hint)
 	}
+
+	// 6.5) 渠道旧 protocol 列不再参与任何过滤：即使把 chA 的 protocol 直接改成
+	// openai-embeddings，各凭据候选与 RequireProtocols 结果也完全不变。
+	if err := env.db.Exec(`UPDATE channels SET protocol = ? WHERE id = ?`, model.ProtocolEmbeddings, chA.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	csAfter, err := router.Candidates(ctx, CandidateQuery{PublicModel: modelName, AllowedChannels: []uint{chA.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !relayITEqualIDs(relayITKeyIDs(csAfter), wantKeys) {
+		t.Fatalf("改渠道 protocol 不应改变候选集合，实际 %v", relayITKeyIDs(csAfter))
+	}
+	for _, c := range csAfter {
+		if got := c.UpstreamProtocol(); got != wantProto[c.ChannelKeyID] {
+			t.Errorf("改渠道 protocol 后凭据 %d 出站协议变为 %q，期望仍 %q", c.ChannelKeyID, got, wantProto[c.ChannelKeyID])
+		}
+	}
 	hint = svc.availableModelsHint(ctx, &RelayRequest{
 		PublicModel: modelName, AllowedChannels: []uint{chA.ID},
 		RequireProtocols: []string{model.ProtocolEmbeddings},
@@ -777,7 +806,7 @@ func TestRelaySameChannelMixedProtocolFailoverPG(t *testing.T) {
 	// ---- 渠道 A：anthropic 渠道内，跟随渠道的凭据 401 → 覆盖成 openai-chat 的凭据接管 ----
 	chA := makeRelayITChannelProtocol(t, env, "mix-a", model.ProtocolAnthropic, upstream.URL, true)
 	makeRelayITBinding(t, env, chA.ID, modelName, upModel)
-	kA1 := makeRelayITKeyWithProtocol(t, env, chA.ID, "a-follow", "sk-ant-bad", 1, model.StringList{modelName}, true, "")
+	kA1 := makeRelayITKeyWithProtocol(t, env, chA.ID, "a-ant-explicit", "sk-ant-bad", 1, model.StringList{modelName}, true, model.ProtocolAnthropic)
 	kA2 := makeRelayITKeyWithProtocol(t, env, chA.ID, "a-open", "sk-open-good", 2, model.StringList{modelName}, true, model.ProtocolOpenAIChat)
 
 	resetCalls()

@@ -20,7 +20,12 @@ import (
 
 func fixtureUpstreamKey(t *testing.T, db *gorm.DB, channelID uint) {
 	t.Helper()
-	k := model.ChannelKey{ChannelID: channelID, Name: "默认密钥", Enabled: true}
+	var ch model.Channel
+	proto := model.ProtocolOpenAIChat
+	if err := db.Select("protocol").First(&ch, channelID).Error; err == nil && ch.Protocol != "" {
+		proto = ch.Protocol
+	}
+	k := model.ChannelKey{ChannelID: channelID, Name: "默认密钥", Protocol: proto, Enabled: true}
 	if err := db.Create(&k).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -29,9 +34,9 @@ func fixtureUpstreamKey(t *testing.T, db *gorm.DB, channelID uint) {
 
 func TestChannelKeyScope(t *testing.T) {
 	s := &Server{deps: &Deps{}}
-	old := model.ChannelKey{ID: 1, Name: "k", Enabled: true, Models: model.StringList{"a", "b"}}
+	old := model.ChannelKey{ID: 1, Name: "k", Protocol: model.ProtocolOpenAIChat, Enabled: true, Models: model.StringList{"a", "b"}}
 	allowed := map[string]bool{"a": true}
-	if _, err := s.buildChannelKey(model.ChannelKey{ID: 2, Name: "bad"}, channelKeyPayload{}, allowed); err == nil {
+	if _, err := s.buildChannelKey(model.ChannelKey{ID: 2, Name: "bad", Protocol: model.ProtocolOpenAIChat}, channelKeyPayload{}, allowed); err == nil {
 		t.Fatal("不能把缺失的范围保存为全部模型")
 	}
 	k, err := s.buildChannelKey(old, channelKeyPayload{}, allowed)
@@ -83,7 +88,7 @@ func TestChannelKeysAdminRoundTrip(t *testing.T) {
 		}
 		return w.Body.String()
 	}
-	raw := call("POST", "/channels", `{"name":"multi-it","base_url":"https://example.invalid","models":[{"public_name":"alpha"},{"public_name":"beta"},{"public_name":"gamma"}],"keys":[{"name":"a","protocol":"anthropic-messages","api_key":"test-secret-a","models":["alpha"],"priority":2},{"name":"b","api_key":"test-secret-b","models":["beta"],"priority":1}]}`, 200)
+	raw := call("POST", "/channels", `{"name":"multi-it","base_url":"https://example.invalid","models":[{"public_name":"alpha"},{"public_name":"beta"},{"public_name":"gamma"}],"keys":[{"name":"a","protocol":"anthropic-messages","api_key":"test-secret-a","models":["alpha"],"priority":2},{"name":"b","protocol":"openai-chat","api_key":"test-secret-b","models":["beta"],"priority":1}]}`, 200)
 	var ch model.Channel
 	if err = json.Unmarshal([]byte(raw), &ch); err != nil || ch.ID == 0 {
 		t.Fatal("渠道创建失败")
@@ -92,6 +97,16 @@ func TestChannelKeysAdminRoundTrip(t *testing.T) {
 	defer db.Where("channel_id = ?", ch.ID).Delete(&model.ChannelModel{})
 	defer db.Where("channel_id = ?", ch.ID).Delete(&model.ChannelKey{})
 	base := fmt.Sprintf("/channels/%d", ch.ID)
+	call("POST", "/channels", `{"name":"no-proto-it","base_url":"https://example.invalid","keys":[{"name":"x","no_auth":true,"models":[]}]}`, 400)
+	call("POST", "/channels", `{"name":"empty-proto-it","base_url":"https://example.invalid","keys":[{"name":"x","protocol":"","no_auth":true,"models":[]}]}`, 400)
+	// 渠道级「默认上游协议」已取消：纯 protocol 更新等同无字段更新（400），
+	// 与其它字段一起提交时也绝不改写 channels.protocol 或已有密钥协议。
+	call("PUT", base, `{"protocol":"gemini-generateContent"}`, 400)
+	call("PUT", base, `{"name":"multi-it","protocol":"gemini-generateContent"}`, 200)
+	var afterChProto model.Channel
+	if err := db.First(&afterChProto, ch.ID).Error; err != nil || afterChProto.Protocol != model.ProtocolOpenAIChat {
+		t.Fatalf("updateChannel 不应改写 channels.protocol（应仍是初始 openai-chat）: got=%q err=%v", afterChProto.Protocol, err)
+	}
 	call("GET", base+"/models", "", 200)
 	var items struct {
 		Items []model.ChannelKey `json:"items"`
@@ -100,8 +115,8 @@ func TestChannelKeysAdminRoundTrip(t *testing.T) {
 		t.Fatal("密钥列表不完整")
 	}
 	b, a := items.Items[0], items.Items[1]
-	if a.Protocol != model.ProtocolAnthropic || b.Protocol != "" {
-		t.Fatal("创建后应保留独立协议与跟随渠道两种状态")
+	if a.Protocol != model.ProtocolAnthropic || b.Protocol != model.ProtocolOpenAIChat {
+		t.Fatal("创建后应保留每把密钥各自指定的协议")
 	}
 	s.recordChannelTest(db, a, false, "一把失败")
 	var afterProbe model.Channel
@@ -146,10 +161,12 @@ func TestChannelKeysAdminRoundTrip(t *testing.T) {
 	call("PUT", base, `{"api_key":"test-secret-c"}`, 400)
 	call("PUT", base, `{"name":"bad","models":[],"keys":[]}`, 400)
 	call("PUT", base+"/models", `{"items":[{"public_name":"alpha"}]}`, 400)
-	call("POST", base+"/keys", `{"name":"missing"}`, 400)
-	call("POST", base+"/keys", `{"name":"missing-scope","no_auth":true}`, 400)
-	call("POST", base+"/keys", `{"name":"null-scope","no_auth":true,"models":null}`, 400)
-	call("POST", base+"/keys", `{"name":"bad","no_auth":true,"models":["unknown"]}`, 400)
+	call("POST", base+"/keys", `{"name":"missing","protocol":"openai-chat"}`, 400)
+	call("POST", base+"/keys", `{"name":"missing-proto","no_auth":true,"models":[]}`, 400)
+	call("POST", base+"/keys", `{"name":"empty-proto","protocol":"","no_auth":true,"models":[]}`, 400)
+	call("POST", base+"/keys", `{"name":"missing-scope","protocol":"openai-chat","no_auth":true}`, 400)
+	call("POST", base+"/keys", `{"name":"null-scope","protocol":"openai-chat","no_auth":true,"models":null}`, 400)
+	call("POST", base+"/keys", `{"name":"bad","protocol":"openai-chat","no_auth":true,"models":["unknown"]}`, 400)
 	call("PUT", base, fmt.Sprintf(`{"keys":[{"id":%d,"name":"b"},{"id":%d,"name":"a"}]}`, a.ID, b.ID), 200)
 	aPath := fmt.Sprintf("%s/keys/%d", base, a.ID)
 	bPath := fmt.Sprintf("%s/keys/%d", base, b.ID)
@@ -175,9 +192,9 @@ func TestChannelKeysAdminRoundTrip(t *testing.T) {
 	if err := db.First(&updated, b.ID).Error; err != nil || updated.Protocol != model.ProtocolOpenAIResponses {
 		t.Fatal("单独更新密钥协议失败")
 	}
-	call("PUT", bPath, `{"protocol":""}`, 200)
-	if err := db.First(&updated, b.ID).Error; err != nil || updated.Protocol != "" {
-		t.Fatal("显式清空协议应恢复跟随渠道")
+	call("PUT", bPath, `{"protocol":""}`, 400)
+	if err := db.First(&updated, b.ID).Error; err != nil || updated.Protocol != model.ProtocolOpenAIResponses {
+		t.Fatal("空协议必须被拒绝且保留原协议，不能恢复跟随渠道")
 	}
 	call("DELETE", bPath, "", 200)
 	call("DELETE", aPath, "", 400)

@@ -36,8 +36,9 @@ func TestForwarderHeadersByProtocol(t *testing.T) {
 	inbound.Set("X-Secret", "不该透传")
 
 	cand := Candidate{
-		Channel: model.Channel{Protocol: model.ProtocolAnthropic, BaseURL: srv.URL},
-		Binding: model.ChannelModel{PublicName: "m", UpstreamName: "m"},
+		Channel:            model.Channel{BaseURL: srv.URL},
+		ChannelKeyProtocol: model.ProtocolAnthropic,
+		Binding:            model.ChannelModel{PublicName: "m", UpstreamName: "m"},
 	}
 	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false}`)
 	if _, err := fwd.Do(t.Context(), cand, "/v1/chat/completions", body, inbound, false, false, false); err != nil {
@@ -65,7 +66,7 @@ func TestForwarderHeadersByProtocol(t *testing.T) {
 
 	// 非 Anthropic 渠道：这两个头不该跟过去
 	got = nil
-	cand.Channel.Protocol = model.ProtocolOpenAIChat
+	cand.ChannelKeyProtocol = model.ProtocolOpenAIChat
 	if _, err := fwd.Do(t.Context(), cand, "/v1/chat/completions", body, inbound, false, false, false); err != nil {
 		t.Fatal(err)
 	}

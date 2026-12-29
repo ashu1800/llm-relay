@@ -433,7 +433,7 @@ func TestMigrateChannelKeyFromLegacyColumns(t *testing.T) {
 	db.Exec(`DELETE FROM settings WHERE key = 'channel_keys_migration_v1'`)
 
 	if err := db.Exec(`INSERT INTO channels (name, base_url, protocol, enabled, api_key_enc, api_key_hint, created_at, updated_at)
-		VALUES ('ckmig-it-ch', 'http://x', 'openai-chat', true, 'CIPHER-OLD', 'sk-old...hint', now(), now())`).Error; err != nil {
+		VALUES ('ckmig-it-ch', 'http://x', 'anthropic-messages', true, 'CIPHER-OLD', 'sk-old...hint', now(), now())`).Error; err != nil {
 		t.Fatalf("造旧渠道失败: %v", err)
 	}
 	var cid uint
@@ -450,8 +450,8 @@ func TestMigrateChannelKeyFromLegacyColumns(t *testing.T) {
 	}
 	var cid2 uint
 	db.Raw("SELECT id FROM channels WHERE name = 'ckmig-it-haskey'").Scan(&cid2)
-	if err := db.Exec(`INSERT INTO channel_keys (channel_id, name, api_key_enc, api_key_hint, enabled, priority, models, created_at, updated_at)
-		VALUES (?, 'self', 'CIPHER-EXIST', 'sk-self...hint', true, 5, '["ckmig-m"]', now(), now())`, cid2).Error; err != nil {
+	if err := db.Exec(`INSERT INTO channel_keys (channel_id, name, protocol, api_key_enc, api_key_hint, enabled, priority, models, created_at, updated_at)
+		VALUES (?, 'self', 'openai-chat', 'CIPHER-EXIST', 'sk-self...hint', true, 5, '["ckmig-m"]', now(), now())`, cid2).Error; err != nil {
 		t.Fatalf("造已有渠道凭据失败: %v", err)
 	}
 
@@ -468,8 +468,9 @@ func TestMigrateChannelKeyFromLegacyColumns(t *testing.T) {
 	}
 	k := keys[0]
 	if k.Name != "默认密钥" || !k.Enabled || k.Priority != 0 ||
-		k.APIKeyEnc != "CIPHER-OLD" || k.APIKeyHint != "sk-old...hint" {
-		t.Errorf("迁移出的默认凭据字段不对: %+v", k)
+		k.APIKeyEnc != "CIPHER-OLD" || k.APIKeyHint != "sk-old...hint" ||
+		k.Protocol != model.ProtocolAnthropic {
+		t.Errorf("迁移出的默认凭据字段不对（协议应固化为迁移时的渠道协议）: %+v", k)
 	}
 	if len(k.Models) != 0 {
 		t.Errorf("旧单密钥为全部模型，Models 应为 []，实际 %v", k.Models)
@@ -516,5 +517,78 @@ func TestMigrateChannelKeyFromLegacyColumns(t *testing.T) {
 	db.First(&ch, cid)
 	if ch.APIKeyEnc != "" || ch.APIKeyHint != "" {
 		t.Errorf("重复迁移后旧列应保持清空，实际 enc=%q hint=%q", ch.APIKeyEnc, ch.APIKeyHint)
+	}
+}
+
+// TestChannelKeyProtocolMaterializeMigration 钉住「取消渠道默认上游协议」的迁移语义：
+// 旧库 protocol=”（跟随渠道）在升级时物化为当时的 channels.protocol，随后列变 NOT NULL、
+// 去默认值并加 CHECK (protocol <> ”)；此后修改 channels.protocol 不再影响已有密钥协议。
+func TestChannelKeyProtocolMaterializeMigration(t *testing.T) {
+	s := testStore(t)
+	if err := s.Migrate(); err != nil {
+		t.Fatalf("初始迁移失败: %v", err)
+	}
+	db := s.db
+	cleanup := func() {
+		db.Exec(`DELETE FROM channel_keys WHERE channel_id IN (SELECT id FROM channels WHERE name = 'ckproto-it-ch')`)
+		db.Exec(`DELETE FROM channels WHERE name = 'ckproto-it-ch'`)
+		// 兜底恢复全表约束（即使中途 t.Fatal 也不影响同库其它用例）
+		db.Exec(`ALTER TABLE channel_keys ALTER COLUMN protocol SET NOT NULL`)
+		db.Exec(`ALTER TABLE channel_keys DROP CONSTRAINT IF EXISTS chk_channel_keys_protocol_nonempty`)
+		db.Exec(`ALTER TABLE channel_keys ADD CONSTRAINT chk_channel_keys_protocol_nonempty CHECK (protocol <> '')`)
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+
+	if err := db.Exec(`INSERT INTO channels (name, base_url, protocol, enabled, currency, monitor_type, created_at, updated_at)
+		VALUES ('ckproto-it-ch', 'http://x', 'anthropic-messages', true, 'USD', 'none', now(), now())`).Error; err != nil {
+		t.Fatal(err)
+	}
+	var cid uint
+	db.Raw("SELECT id FROM channels WHERE name = 'ckproto-it-ch'").Scan(&cid)
+
+	// 模拟升级前带默认值的旧列（含 protocol='' 行）：临时去掉新约束再插空协议行
+	db.Exec(`ALTER TABLE channel_keys DROP CONSTRAINT IF EXISTS chk_channel_keys_protocol_nonempty`)
+	db.Exec(`ALTER TABLE channel_keys ALTER COLUMN protocol DROP NOT NULL`)
+	if err := db.Exec(`INSERT INTO channel_keys (channel_id, name, protocol, api_key_enc, enabled, priority, models, created_at, updated_at)
+		VALUES (?, 'legacy-follow', '', 'CIPHER-X', true, 0, '[]', now(), now())`, cid).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.Migrate(); err != nil {
+		t.Fatalf("含空协议凭据的库迁移失败: %v", err)
+	}
+	var got string
+	db.Raw(`SELECT protocol FROM channel_keys WHERE channel_id = ? AND name = 'legacy-follow'`, cid).Scan(&got)
+	if got != model.ProtocolAnthropic {
+		t.Fatalf("旧空协议凭据应物化为当时渠道协议 anthropic-messages，实际 %q", got)
+	}
+
+	// 去默认值 + 非空 + CHECK 约束都必须在：漏写协议或写空串必须被数据库直接拒绝
+	if err := db.Exec(`INSERT INTO channel_keys (channel_id, name, api_key_enc, enabled, priority, models, created_at, updated_at)
+		VALUES (?, 'no-proto', 'CIPHER-Y', true, 0, '[]', now(), now())`, cid).Error; err == nil {
+		t.Error("protocol 已无默认值且 NOT NULL，省略 protocol 的插入必须失败")
+	}
+	if err := db.Exec(`INSERT INTO channel_keys (channel_id, name, protocol, api_key_enc, enabled, priority, models, created_at, updated_at)
+		VALUES (?, 'empty-proto', '', 'CIPHER-Y', true, 0, '[]', now(), now())`, cid).Error; err == nil {
+		t.Error("CHECK (protocol <> '') 应拒绝空串协议")
+	}
+	// 上面失败的 INSERT 不在事务内（每条 Exec 独立自动提交），不会污染后续查询
+
+	// 修改渠道 protocol 列不能再改变已有密钥的协议
+	if err := db.Exec(`UPDATE channels SET protocol = 'openai-responses' WHERE id = ?`, cid).Error; err != nil {
+		t.Fatal(err)
+	}
+	db.Raw(`SELECT protocol FROM channel_keys WHERE channel_id = ? AND name = 'legacy-follow'`, cid).Scan(&got)
+	if got != model.ProtocolAnthropic {
+		t.Fatalf("修改渠道 protocol 后密钥协议不应跟随改变，实际 %q", got)
+	}
+	// 再次启动迁移也必须幂等，不把已有协议改回去
+	if err := s.Migrate(); err != nil {
+		t.Fatalf("重复迁移失败: %v", err)
+	}
+	db.Raw(`SELECT protocol FROM channel_keys WHERE channel_id = ? AND name = 'legacy-follow'`, cid).Scan(&got)
+	if got != model.ProtocolAnthropic {
+		t.Fatalf("重复迁移后密钥协议应保持 anthropic-messages，实际 %q", got)
 	}
 }

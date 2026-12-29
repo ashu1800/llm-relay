@@ -61,9 +61,9 @@ func TestRotateSecretAtomicity(t *testing.T) {
 	enc2, _ := oldCipher.Encrypt("sk-rot-two-123456789")
 	badEnc, _ := otherCipher.Encrypt("sk-rot-bad-123456789")
 	keys := []model.ChannelKey{
-		{ChannelID: ch.ID, Name: "k1", APIKeyEnc: enc1, Enabled: true},
-		{ChannelID: ch.ID, Name: "k2", APIKeyEnc: enc2, Enabled: true},
-		{ChannelID: ch.ID, Name: "bad", APIKeyEnc: badEnc, Enabled: true},
+		{ChannelID: ch.ID, Name: "k1", Protocol: model.ProtocolOpenAIChat, APIKeyEnc: enc1, Enabled: true},
+		{ChannelID: ch.ID, Name: "k2", Protocol: model.ProtocolOpenAIChat, APIKeyEnc: enc2, Enabled: true},
+		{ChannelID: ch.ID, Name: "bad", Protocol: model.ProtocolOpenAIChat, APIKeyEnc: badEnc, Enabled: true},
 	}
 	for i := range keys {
 		if err := db.Create(&keys[i]).Error; err != nil {

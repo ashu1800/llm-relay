@@ -101,6 +101,9 @@ func (s *Store) Migrate() error {
 	if err := s.migrateChannelKeys(); err != nil {
 		return err
 	}
+	if err := s.materializeEmptyChannelKeyProtocols(); err != nil {
+		return err
+	}
 	// 单价从「渠道 × 模型」搬到「模型级」（2026-10-27）。必须在 AutoMigrate
 	// 之后：新表得先存在。它读的是 channel_models 上**即将被删掉**的老价格列，
 	// 所以顺序是「先建表 → 搬数据 → 再删列」（删列在 migrateLegacySchema 里）。
@@ -289,6 +292,15 @@ func (s *Store) migrateLegacySchema() error {
 			if err := s.db.Exec(stmt).Error; err != nil {
 				return fmt.Errorf("迁移 request_logs 上游凭据/直通标记列失败: %w", err)
 			}
+		}
+	}
+	if s.hasTable("channel_keys") && !s.hasColumn("channel_keys", "protocol") {
+		// 极老库 channel_keys 尚无 protocol 列：先以带临时默认值的 NOT NULL 补上，
+		// 让 AutoMigrate 不在存量行上直接 ADD COLUMN ... NOT NULL 失败；
+		// materializeEmptyChannelKeyProtocols 会在迁移后回填并 DROP DEFAULT。
+		if err := s.db.Exec(
+			"ALTER TABLE channel_keys ADD COLUMN protocol varchar(32) NOT NULL DEFAULT ''").Error; err != nil {
+			return fmt.Errorf("迁移 channel_keys.protocol 失败: %w", err)
 		}
 	}
 
@@ -753,8 +765,13 @@ func (s *Store) migrateChannelKeys() error {
 		if len(keys) > 0 {
 			continue
 		}
+		proto := ch.Protocol
+		if proto == "" {
+			proto = model.ProtocolOpenAIChat
+		}
 		key := model.ChannelKey{
 			ChannelID: ch.ID, Name: "默认密钥",
+			Protocol:  proto,
 			APIKeyEnc: ch.APIKeyEnc, APIKeyHint: ch.APIKeyHint,
 			Enabled: true, Priority: 0, Models: model.StringList{},
 		}
@@ -771,6 +788,44 @@ func (s *Store) migrateChannelKeys() error {
 	}
 	slog.Info("渠道单密钥已迁移为渠道凭据", "新增凭据", created)
 	return nil
+}
+
+// materializeEmptyChannelKeyProtocols 把旧库「protocol = ”（跟随渠道）」一次性物化为
+// 当时的渠道协议，随后收紧 NOT NULL 并去掉 DEFAULT ”。
+//
+// 之后渠道上不再存在「默认上游协议」：即使事后 UPDATE channels.protocol 或继续改
+// 渠道其它字段，这些密钥的协议也不会再跟着变；数据库列也不再有默认值兜底，
+// 任何漏填 protocol 的新增都会立刻报错，而不是静默写成跟随渠道。
+func (s *Store) materializeEmptyChannelKeyProtocols() error {
+	if !s.hasTable("channel_keys") || !s.hasColumn("channel_keys", "protocol") {
+		return nil
+	}
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(`UPDATE channel_keys ck
+			SET protocol = COALESCE(NULLIF(c.protocol, ''), ?)
+			FROM channels c
+			WHERE ck.channel_id = c.id AND (ck.protocol IS NULL OR ck.protocol = '')`,
+			model.ProtocolOpenAIChat).Error; err != nil {
+			return fmt.Errorf("回填渠道凭据空协议失败: %w", err)
+		}
+		if err := tx.Exec(`UPDATE channel_keys SET protocol = ? WHERE protocol IS NULL OR protocol = ''`,
+			model.ProtocolOpenAIChat).Error; err != nil {
+			return fmt.Errorf("兜底回填孤立凭据空协议失败: %w", err)
+		}
+		if err := tx.Exec(`ALTER TABLE channel_keys ALTER COLUMN protocol SET NOT NULL`).Error; err != nil {
+			return fmt.Errorf("收紧 channel_keys.protocol NOT NULL 失败: %w", err)
+		}
+		if err := tx.Exec(`ALTER TABLE channel_keys ALTER COLUMN protocol DROP DEFAULT`).Error; err != nil {
+			return fmt.Errorf("移除 channel_keys.protocol 默认值失败: %w", err)
+		}
+		if err := tx.Exec(`ALTER TABLE channel_keys DROP CONSTRAINT IF EXISTS chk_channel_keys_protocol_nonempty`).Error; err != nil {
+			return fmt.Errorf("清理 channel_keys 协议非空约束失败: %w", err)
+		}
+		if err := tx.Exec(`ALTER TABLE channel_keys ADD CONSTRAINT chk_channel_keys_protocol_nonempty CHECK (protocol <> '')`).Error; err != nil {
+			return fmt.Errorf("添加 channel_keys 协议非空约束失败: %w", err)
+		}
+		return nil
+	})
 }
 
 // clearLegacyChannelKeyColumns 清空 channels 上仅供迁移的旧密钥列。

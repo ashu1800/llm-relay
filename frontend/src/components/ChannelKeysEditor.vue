@@ -7,17 +7,14 @@ import { type ChannelKeyDraft, keyDraftErrors, nextKeyDraft } from './channelKey
 const props = defineProps<{
   modelValue: ChannelKeyDraft[]
   modelOptions: string[]
-  channelProtocol: string
   showErrors: boolean
 }>()
 const emit = defineEmits<{ 'update:modelValue': [ChannelKeyDraft[]] }>()
 const keys = computed(() => props.modelValue)
 const modelNames = computed(() => [...new Set(props.modelOptions.map(m => m.trim()).filter(Boolean))])
 const errors = computed(() => keyDraftErrors(keys.value, modelNames.value))
-const protocolOptions = computed(() => {
-  const current = PROTOCOLS.find(p => p.value === props.channelProtocol)
-  return [{ value: '', label: `跟随渠道 · ${current?.label || props.channelProtocol}` }, ...PROTOCOLS]
-})
+// 每把密钥独立指定协议：下拉只列真实协议，不提供「跟随渠道」选项。
+const protocolOptions = PROTOCOLS
 const panel = ref<HTMLElement>()
 
 function update(index: number, patch: Partial<ChannelKeyDraft>) {
@@ -49,7 +46,7 @@ function choices(key: ChannelKeyDraft) {
   <section ref="panel" class="key-editor" aria-label="上游密钥">
     <header class="key-heading">
       <h3>上游密钥</h3><span class="key-count">{{ keys.length }}</span>
-      <a-tooltip title="优先级数字越小越先尝试，相同则按密钥 ID 升序。模型范围留空时，包含今后新增的模型。">
+      <a-tooltip title="每把密钥独立指定自己的上游协议（必填），同渠道可混用不同协议；优先级数字越小越先尝试，相同则按密钥 ID 升序。模型范围留空时包含今后新增的模型。">
         <InfoCircleOutlined class="key-help" tabindex="0" aria-label="密钥优先级及模型范围说明" />
       </a-tooltip>
       <a-button class="add-key" size="small" @click="add"><PlusOutlined />添加密钥</a-button>
@@ -59,9 +56,10 @@ function choices(key: ChannelKeyDraft) {
         <div class="key-line key-main">
           <a-input class="key-name" :value="key.name" placeholder="密钥名称" :aria-label="`密钥 ${index + 1} 名称`"
             @update:value="(v: string) => update(index, { name: v })" />
-          <a-select class="key-protocol" :value="key.protocol || ''" :options="protocolOptions"
-            :aria-label="`密钥 ${index + 1} 上游协议`" :dropdown-match-select-width="false"
-            @update:value="(v: unknown) => update(index, { protocol: String(v) })" />
+          <a-select class="key-protocol" :value="key.protocol || undefined" :options="protocolOptions"
+            placeholder="请选择协议" :status="!key.protocol && showErrors ? 'error' : undefined"
+            :aria-label="`密钥 ${index + 1} 上游协议（必选）`" :dropdown-match-select-width="false"
+            @update:value="(v: unknown) => update(index, { protocol: String(v ?? '') })" />
           <a-input-number class="key-priority" :value="key.priority" :min="0" :max="9999" :precision="0"
             addon-before="优先级" :aria-label="`密钥 ${index + 1} 优先级`"
             @update:value="(v: unknown) => update(index, { priority: Number(v) || 0 })" />

@@ -181,6 +181,7 @@ func TestBuildCandidatesExactMatchNotMisjudgedAsFallback(t *testing.T) {
 		PublicName:   "deepseek-chat",
 		UpstreamName: "deepseek-chat",
 		BindingID:    11,
+		KeyProtocol:  model.ProtocolOpenAIChat,
 	}}
 
 	got := r.buildCandidates(rows, CandidateQuery{PublicModel: "deepseek-chat"}, time.Now())
@@ -314,10 +315,10 @@ func TestBuildCandidatesDecryptsKeepsKeyOrder(t *testing.T) {
 	// logger 置空同时钉住解密失败路径不依赖日志器存在。
 	r := &Router{cipher: cipher, state: NewChannelState()}
 	rows := []candidateRow{
-		{Channel: model.Channel{ID: 5, Name: "ch"}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 11, KeyName: "first", KeyAPIKeyEnc: encFirst},
-		{Channel: model.Channel{ID: 5, Name: "ch"}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 12, KeyName: "bad", KeyAPIKeyEnc: badCipherText},
-		{Channel: model.Channel{ID: 5, Name: "ch"}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 13, KeyName: "second", KeyAPIKeyEnc: encSecond},
-		{Channel: model.Channel{ID: 5, Name: "ch"}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 14, KeyName: "noauth"},
+		{Channel: model.Channel{ID: 5, Name: "ch"}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 11, KeyName: "first", KeyAPIKeyEnc: encFirst, KeyProtocol: model.ProtocolOpenAIChat},
+		{Channel: model.Channel{ID: 5, Name: "ch"}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 12, KeyName: "bad", KeyAPIKeyEnc: badCipherText, KeyProtocol: model.ProtocolOpenAIChat},
+		{Channel: model.Channel{ID: 5, Name: "ch"}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 13, KeyName: "second", KeyAPIKeyEnc: encSecond, KeyProtocol: model.ProtocolOpenAIChat},
+		{Channel: model.Channel{ID: 5, Name: "ch"}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 14, KeyName: "noauth", KeyProtocol: model.ProtocolOpenAIChat},
 	}
 	got := r.buildCandidates(rows, CandidateQuery{PublicModel: "m"}, time.Now())
 	if len(got) != 3 {

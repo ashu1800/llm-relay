@@ -4,7 +4,8 @@
 // 后端契约（backend/internal/api/admin_channel_keys.go、admin_channel_probe.go、
 // admin_channel_models.go）：
 //   - 每把密钥：id / name(1..64) / api_key / no_auth / enabled / priority(0..9999)
-//     / models（[] 表示全部模型；非空是白名单对外名的子集）/ protocol（'' 跟随渠道）
+//     / models（[] 表示全部模型；非空是白名单对外名的子集）/ protocol（必填，每把密钥显式指定）
+//   - 渠道不再存在「默认上游协议」，protocol 不允许为空串「跟随渠道」
 //   - 新建空 api_key 必须显式 no_auth:true；已保存密钥提交空 api_key 表示保持原密文
 //   - 编辑必须保留原 id，且至少保留一把启用的密钥
 //   - GET /channels/:id/models/discover?key_id=… 只探测已保存凭据；表单凭据走
@@ -25,9 +26,9 @@ export interface ChannelKeyDraft {
   enabled: boolean
   priority: number
   models: string[]
-  /** 该密钥的上游协议；空串表示跟随渠道的 protocol */
+  /** 该密钥的上游协议，必填；不再有「空串跟随渠道」 */
   protocol: string
-  /** 接口回填时记录的已保存协议（'' = 当时跟随渠道），用于判断编辑中协议是否改过 */
+  /** 接口回填时记录的已保存协议，用于判断编辑中协议是否改过 */
   protocol_saved?: string
   /** 接口返回 models:null/非数组时置位：不能静默当作 []（=全部模型） */
   modelsInvalid?: boolean
@@ -45,8 +46,7 @@ export interface ChannelKeyPayload {
   protocol: string
 }
 
-// 允许的密钥协议与后端 model.ValidChannelKeyProtocol 同一份来源：
-// 空串（跟随渠道）由校验分支单独放行，这里只列可显式覆盖的已知协议。
+// 允许的密钥协议与后端 model.ValidChannelKeyProtocol 同一份来源（不含空串）。
 const VALID_KEY_PROTOCOLS = new Set(PROTOCOLS.map((p) => p.value))
 
 export const KEY_NAME_MAX = 64
@@ -57,9 +57,10 @@ function trimText(v: unknown): string {
   return String(v ?? '').trim()
 }
 
-/** 新建渠道的初始密钥：没有 api_key 也没有 no_auth，保存前要求用户显式二选一 */
-export function defaultKeyDraft(): ChannelKeyDraft {
-  return { name: '默认密钥', api_key: '', no_auth: false, enabled: true, priority: 0, models: [], protocol: '' }
+/** 新建渠道的初始密钥：没有 api_key 也没有 no_auth，保存前要求用户显式二选一。
+ *  协议默认未选（空串），要求用户显式选择；也可由调用方传入模板协议预填。 */
+export function defaultKeyDraft(protocol = ''): ChannelKeyDraft {
+  return { name: '默认密钥', api_key: '', no_auth: false, enabled: true, priority: 0, models: [], protocol }
 }
 
 function nextKeyName(keys: ChannelKeyDraft[]): string {
@@ -73,8 +74,10 @@ function nextKeyName(keys: ChannelKeyDraft[]): string {
   return name
 }
 
-/** 新增一把空白密钥：默认不启用免密，用户必须填 key 或显式勾免密 */
+/** 新增一把空白密钥：默认不启用免密，用户必须填 key 或显式勾免密。
+ *  协议优先预填同渠道已有密钥的显式协议作为起点（保存后即固定在本密钥上），没有则留空待选。 */
 export function nextKeyDraft(keys: ChannelKeyDraft[]): ChannelKeyDraft {
+  const prefillProtocol = (keys || []).map((k) => trimText(k.protocol)).find((p) => p !== '') || ''
   return {
     name: nextKeyName(keys || []),
     api_key: '',
@@ -82,7 +85,7 @@ export function nextKeyDraft(keys: ChannelKeyDraft[]): ChannelKeyDraft {
     enabled: true,
     priority: Math.min(KEY_PRIORITY_MAX, (keys || []).length),
     models: [],
-    protocol: ''
+    protocol: prefillProtocol
   }
 }
 
@@ -106,7 +109,7 @@ export function normaliseKeyDrafts(items: any[] | null | undefined): ChannelKeyD
       priority: Number(src.priority) || 0,
       models: modelsOk ? Array.from(rawModels, (m: any) => String(m)) : [],
       protocol,
-      // 标记回填时的协议（含 '' 跟随渠道），planModelDiscover 据此判断是否改过
+      // 标记回填时的协议，planModelDiscover 据此判断是否改过
       protocol_saved: protocol,
       cooldown_ms: Number(src.cooldown_ms) || 0
     }
@@ -130,7 +133,7 @@ export function keysPayload(keys: ChannelKeyDraft[]): ChannelKeyPayload[] {
     priority: Number(k.priority) || 0,
     // 不按白名单过滤：失效引用必须显式报错，不能收窄成 []（=全部）
     models: Array.from(k.models || [], (m) => trimText(m)),
-    // 空串表示跟随渠道：始终显式提交，避免“未传=保留旧协议”的歧义
+    // 每把密钥独立协议：始终显式提交非空 protocol（空串由保存前校验拦截）
     protocol: trimText(k.protocol)
   }))
 }
@@ -154,7 +157,8 @@ export function keyDraftError(
   }
 
   const protocol = trimText(key.protocol)
-  if (protocol && !VALID_KEY_PROTOCOLS.has(protocol)) {
+  if (!protocol) return '请选择上游协议（每把密钥都必须指定自己的协议）'
+  if (!VALID_KEY_PROTOCOLS.has(protocol)) {
     return '不支持的密钥上游协议：' + protocol
   }
 
@@ -203,7 +207,6 @@ export function validateKeysForSave(keys: ChannelKeyDraft[], allowedModels: stri
 
 export interface DiscoverConfigInput {
   base_url: string
-  protocol: string
   proxy_id?: number
 }
 
@@ -246,20 +249,20 @@ export function planModelDiscover(args: {
   const keyId = Number(key.id) || 0
   const config = args.config
   const baseUrl = trimText(config?.base_url)
-  const channelProtocol = trimText(config?.protocol)
   const keyProtocol = trimText(key.protocol)
-  // 回填时记录的原协议；未带标记的旧调用视为未改，保持既有测试/调用兼容
+  if (!keyProtocol || !VALID_KEY_PROTOCOLS.has(keyProtocol)) {
+    return { kind: 'error', message: '请先为所选密钥选择有效的上游协议，再获取模型列表' }
+  }
   const savedKeyProtocol = key.protocol_saved === undefined || key.protocol_saved === null
     ? keyProtocol
     : trimText(key.protocol_saved)
-  // 有效协议：密钥 protocol 非空覆盖渠道，空串跟随渠道
-  const effectiveProtocol = keyProtocol || channelProtocol
-  const savedEffectiveProtocol = savedKeyProtocol || channelProtocol
+  // 探测协议只看这把密钥自己的协议，不再读取渠道协议
+  const effectiveProtocol = keyProtocol
   // 显式免密走表单探测，不能因为有旧 ID 而发送切换前的凭据。
   if (channelId > 0 && saved && keyId > 0 && !apiKey && !key.no_auth) {
     // 保存值探测（GET ?key_id=）会用库里的旧密钥协议；协议改过又没有新明文时，
     // 临时 POST 会丢鉴权头，只能要求先保存渠道或重新填写 API Key。
-    if (effectiveProtocol !== savedEffectiveProtocol) {
+    if (effectiveProtocol !== savedKeyProtocol) {
       return {
         kind: 'error',
         message: '密钥的上游协议已修改：请先保存渠道，或重新填写这把密钥的 API Key 后再探测'
@@ -282,7 +285,7 @@ export function planModelDiscover(args: {
     kind: 'post',
     payload: {
       base_url: baseUrl,
-      // 临时探测必须用实际协议（密钥覆盖优先，空串跟随渠道表单协议）
+      // 临时探测必须用这把密钥自己声明的协议
       protocol: effectiveProtocol,
       api_key: apiKey,
       proxy_id: Number(config?.proxy_id) || 0
@@ -290,16 +293,15 @@ export function planModelDiscover(args: {
   }
 }
 
-/** 表单的地址/协议/代理是否与已保存渠道一致（GET 已保存凭据的前提） */
+/** 表单的地址/代理是否与已保存渠道一致（GET 已保存凭据的前提；密钥协议变化由 key.protocol_saved 单独比对） */
 export function sameUpstreamConfig(
-  form: { base_url?: string; protocol?: string; proxy_id?: number } | null | undefined,
-  saved: { base_url?: string; protocol?: string; proxy_id?: number } | null | undefined
+  form: { base_url?: string; proxy_id?: number } | null | undefined,
+  saved: { base_url?: string; proxy_id?: number } | null | undefined
 ): boolean {
   if (!form || !saved) return false
   const normUrl = (v?: string | null) => String(v ?? '').trim().replace(/\/+$/, '')
   return (
     normUrl(form.base_url) === normUrl(saved.base_url) &&
-    String(form.protocol ?? '') === String(saved.protocol ?? '') &&
     (Number(form.proxy_id) || 0) === (Number(saved.proxy_id) || 0)
   )
 }

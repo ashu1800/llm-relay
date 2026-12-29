@@ -164,7 +164,7 @@ func TestDuplicateChannelCopiesKeysAndWitelist(t *testing.T) {
 	enc2, _ := cipher.Encrypt("sk-dup-key-two-123")
 	keys := []model.ChannelKey{
 		{ChannelID: src.ID, Name: "k1", Protocol: model.ProtocolGemini, APIKeyEnc: enc1, APIKeyHint: "sk-dup...one", Enabled: true, Priority: 2, Models: model.StringList{prefix + "m1"}},
-		{ChannelID: src.ID, Name: "k2", APIKeyEnc: enc2, APIKeyHint: "sk-dup...two", Enabled: true, Priority: 1, Models: model.StringList{}},
+		{ChannelID: src.ID, Name: "k2", Protocol: model.ProtocolOpenAIChat, APIKeyEnc: enc2, APIKeyHint: "sk-dup...two", Enabled: true, Priority: 1, Models: model.StringList{}},
 	}
 	for _, k := range keys {
 		if err := db.Create(&k).Error; err != nil {

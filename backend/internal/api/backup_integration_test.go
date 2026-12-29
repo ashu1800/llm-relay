@@ -126,7 +126,7 @@ func fixtureBackupKey(t *testing.T, env *backupTestEnv, ch model.Channel, name, 
 	if err != nil {
 		t.Fatalf("加密失败: %v", err)
 	}
-	k := model.ChannelKey{
+	k := model.ChannelKey{Protocol: model.ProtocolOpenAIChat,
 		ChannelID: ch.ID, Name: name, APIKeyEnc: enc, APIKeyHint: secure.MaskKey(plain),
 		Enabled: true, Priority: priority, Models: models,
 	}
@@ -471,7 +471,7 @@ func TestBackupSameNameChannelDoesNotWidenLocalKeys(t *testing.T) {
 			{ID: 2, ChannelID: 555, PublicName: backupTestPrefix + "m2", UpstreamName: "up-y", Enabled: true},
 		},
 		ChannelKeys: []channelKeyExport{{
-			ChannelKey: model.ChannelKey{
+			ChannelKey: model.ChannelKey{Protocol: model.ProtocolOpenAIChat,
 				ID: 3, ChannelID: 555, Name: "imported-key", APIKeyHint: importedHint,
 				Enabled: true, Priority: 1, Models: model.StringList{},
 			},
@@ -530,7 +530,7 @@ func TestBackupChannelKeyValidation(t *testing.T) {
 		SecretFingerprint: secretFingerprint(env.cfg.Security.Secret),
 		Channels: []channelExport{{
 			Channel: model.Channel{
-				ID: 77, Name: channelName, Protocol: model.ProtocolOpenAIChat,
+				ID: 77, Name: channelName, Protocol: model.ProtocolAnthropic,
 				BaseURL: "http://127.0.0.1:1/v1", Currency: model.CurrencyUSD, Enabled: true,
 			},
 		}},
@@ -538,39 +538,39 @@ func TestBackupChannelKeyValidation(t *testing.T) {
 			{ID: 1, ChannelID: 77, PublicName: modelName, UpstreamName: "up", Enabled: true},
 		},
 		ChannelKeys: []channelKeyExport{
-			{ // 合法：指定模型范围
-				ChannelKey: model.ChannelKey{ChannelID: 77, Name: "good", Priority: 1, Enabled: true, Models: model.StringList{modelName}, APIKeyHint: hint},
+			{ // 合法：指定模型范围（模拟旧备份空协议：导入时应按备份渠道协议固化）
+				ChannelKey: model.ChannelKey{Protocol: "", ChannelID: 77, Name: "good", Priority: 1, Enabled: true, Models: model.StringList{modelName}, APIKeyHint: hint},
 				APIKeyEnc:  goodEnc1,
 			},
 			{ // 未知模型
-				ChannelKey: model.ChannelKey{ChannelID: 77, Name: "bad-model", Enabled: true, Models: model.StringList{"ghost"}},
+				ChannelKey: model.ChannelKey{Protocol: model.ProtocolOpenAIChat, ChannelID: 77, Name: "bad-model", Enabled: true, Models: model.StringList{"ghost"}},
 				APIKeyEnc:  goodEnc1,
 			},
 			{ // 优先级越界
-				ChannelKey: model.ChannelKey{ChannelID: 77, Name: "bad-prio", Priority: 10000, Enabled: true},
+				ChannelKey: model.ChannelKey{Protocol: model.ProtocolOpenAIChat, ChannelID: 77, Name: "bad-prio", Priority: 10000, Enabled: true},
 				APIKeyEnc:  goodEnc1,
 			},
 			{ // 名称超长
-				ChannelKey: model.ChannelKey{ChannelID: 77, Name: longName, Enabled: true},
+				ChannelKey: model.ChannelKey{Protocol: model.ProtocolOpenAIChat, ChannelID: 77, Name: longName, Enabled: true},
 				APIKeyEnc:  goodEnc1,
 			},
 			{ // 重名第一条合法，第二条应跳过
-				ChannelKey: model.ChannelKey{ChannelID: 77, Name: "dup", Enabled: true, Models: model.StringList{}},
+				ChannelKey: model.ChannelKey{Protocol: model.ProtocolOpenAIChat, ChannelID: 77, Name: "dup", Enabled: true, Models: model.StringList{}},
 				APIKeyEnc:  goodEnc1,
 			},
 			{
-				ChannelKey: model.ChannelKey{ChannelID: 77, Name: "dup", Enabled: true, Models: model.StringList{}},
+				ChannelKey: model.ChannelKey{Protocol: model.ProtocolOpenAIChat, ChannelID: 77, Name: "dup", Enabled: true, Models: model.StringList{}},
 				APIKeyEnc:  goodEnc2,
 			},
 			{ // 密文不是本机密钥产出的密文（明文/损坏）
-				ChannelKey: model.ChannelKey{ChannelID: 77, Name: "bad-enc", Enabled: true},
+				ChannelKey: model.ChannelKey{Protocol: model.ProtocolOpenAIChat, ChannelID: 77, Name: "bad-enc", Enabled: true},
 				APIKeyEnc:  "PLAINTEXT-NOT-A-CIPHER",
 			},
 			{ // 没有密文却带掩码
-				ChannelKey: model.ChannelKey{ChannelID: 77, Name: "bad-hint", Enabled: true, APIKeyHint: "sk-x...yz"},
+				ChannelKey: model.ChannelKey{Protocol: model.ProtocolOpenAIChat, ChannelID: 77, Name: "bad-hint", Enabled: true, APIKeyHint: "sk-x...yz"},
 			},
 			{ // 合法：models: [] 表示全部
-				ChannelKey: model.ChannelKey{ChannelID: 77, Name: "all", Priority: 9999, Enabled: true, Models: model.StringList{}},
+				ChannelKey: model.ChannelKey{Protocol: model.ProtocolOpenAIChat, ChannelID: 77, Name: "all", Priority: 9999, Enabled: true, Models: model.StringList{}},
 				APIKeyEnc:  goodEnc2,
 			},
 		},
@@ -609,6 +609,9 @@ func TestBackupChannelKeyValidation(t *testing.T) {
 	}
 	if len(got["good"].Models) != 1 || got["good"].Models[0] != modelName {
 		t.Errorf("模型范围保存不对: %+v", got["good"])
+	}
+	if got["good"].Protocol != model.ProtocolAnthropic {
+		t.Errorf("旧备份空协议应按备份渠道协议物化为 anthropic-messages，实际 %q", got["good"].Protocol)
 	}
 	if _, ok := got["dup"]; !ok {
 		t.Error("重名凭据应保留第一条")

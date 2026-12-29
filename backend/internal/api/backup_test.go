@@ -15,7 +15,8 @@ import (
 // 导出必须走带显式字段的 DTO，这里守住这个行为。
 func TestBackupExportKeepsSecrets(t *testing.T) {
 	ck := model.ChannelKey{
-		Name: "主凭据", APIKeyEnc: "CIPHERTEXT-BLOB", APIKeyHint: "sk-ab...yz",
+		Protocol: model.ProtocolOpenAIChat,
+		Name:     "主凭据", APIKeyEnc: "CIPHERTEXT-BLOB", APIKeyHint: "sk-ab...yz",
 		Enabled: true, Models: model.StringList{},
 	}
 	k := model.APIKey{Name: "客户端", KeyPrefix: "sk-local-12", KeyHash: "HASH-BLOB", KeyEnc: "KEY-ENC-BLOB", Enabled: true, UpstreamProtocol: model.ProtocolOpenAIResponses}
@@ -56,7 +57,7 @@ func TestRawEntityWouldDropSecrets(t *testing.T) {
 	if strings.Contains(string(raw), "CIPHERTEXT-BLOB") {
 		t.Fatal("实体的 APIKeyEnc 不应出现在 JSON 里；若此断言失败，说明 DTO 已无必要")
 	}
-	ck := model.ChannelKey{Name: "x", APIKeyEnc: "CIPHERTEXT-BLOB"}
+	ck := model.ChannelKey{Protocol: model.ProtocolOpenAIChat, Name: "x", APIKeyEnc: "CIPHERTEXT-BLOB"}
 	raw, err = json.Marshal(ck)
 	if err != nil {
 		t.Fatal(err)
@@ -146,7 +147,7 @@ func TestNormalizeImportedChannelKey(t *testing.T) {
 	allowed := map[string]bool{"m1": true, "m2": true}
 	okEnc := func(string) error { return nil }
 
-	k := model.ChannelKey{Name: "k1", Priority: 9999, Models: model.StringList{}}
+	k := model.ChannelKey{Protocol: model.ProtocolOpenAIChat, Name: "k1", Priority: 9999, Models: model.StringList{}}
 	if err := normalizeImportedChannelKey(&k, allowed, okEnc); err != nil {
 		t.Fatalf("空 models 应表示全部且合法: %v", err)
 	}
@@ -154,7 +155,7 @@ func TestNormalizeImportedChannelKey(t *testing.T) {
 		t.Errorf("空 models 应保持为空数组，实际 %v", k.Models)
 	}
 
-	k = model.ChannelKey{Name: "k2", Models: model.StringList{"m2", " m1 ", "m2"}}
+	k = model.ChannelKey{Protocol: model.ProtocolOpenAIChat, Name: "k2", Models: model.StringList{"m2", " m1 ", "m2"}}
 	if err := normalizeImportedChannelKey(&k, allowed, okEnc); err != nil {
 		t.Fatalf("合法模型范围不应失败: %v", err)
 	}
@@ -166,14 +167,16 @@ func TestNormalizeImportedChannelKey(t *testing.T) {
 		name string
 		k    model.ChannelKey
 	}{
-		{"缺失模型范围", model.ChannelKey{Name: "k"}},
-		{"空名称", model.ChannelKey{Name: "  "}},
-		{"名称超长", model.ChannelKey{Name: strings.Repeat("名", 65)}},
-		{"优先级越界", model.ChannelKey{Name: "k", Priority: 10000}},
-		{"优先级负数", model.ChannelKey{Name: "k", Priority: -1}},
-		{"未知模型", model.ChannelKey{Name: "k", Models: model.StringList{"m3"}}},
-		{"空白模型", model.ChannelKey{Name: "k", Models: model.StringList{" "}}},
-		{"空密文带掩码", model.ChannelKey{Name: "k", APIKeyHint: "sk-x...yz"}},
+		{"缺失模型范围", model.ChannelKey{Protocol: model.ProtocolOpenAIChat, Name: "k"}},
+		{"空协议", model.ChannelKey{Name: "k", Protocol: "", Models: model.StringList{}}},
+		{"非法协议", model.ChannelKey{Name: "k", Protocol: "bogus", Models: model.StringList{}}},
+		{"空名称", model.ChannelKey{Protocol: model.ProtocolOpenAIChat, Name: "  "}},
+		{"名称超长", model.ChannelKey{Protocol: model.ProtocolOpenAIChat, Name: strings.Repeat("名", 65)}},
+		{"优先级越界", model.ChannelKey{Protocol: model.ProtocolOpenAIChat, Name: "k", Priority: 10000}},
+		{"优先级负数", model.ChannelKey{Protocol: model.ProtocolOpenAIChat, Name: "k", Priority: -1}},
+		{"未知模型", model.ChannelKey{Protocol: model.ProtocolOpenAIChat, Name: "k", Models: model.StringList{"m3"}}},
+		{"空白模型", model.ChannelKey{Protocol: model.ProtocolOpenAIChat, Name: "k", Models: model.StringList{" "}}},
+		{"空密文带掩码", model.ChannelKey{Protocol: model.ProtocolOpenAIChat, Name: "k", APIKeyHint: "sk-x...yz"}},
 	} {
 		k := tc.k
 		if err := normalizeImportedChannelKey(&k, allowed, okEnc); err == nil {
@@ -181,7 +184,7 @@ func TestNormalizeImportedChannelKey(t *testing.T) {
 		}
 	}
 
-	k = model.ChannelKey{Name: "k", Priority: 0, APIKeyEnc: "SOME-CIPHER-TEXT"}
+	k = model.ChannelKey{Protocol: model.ProtocolOpenAIChat, Name: "k", Priority: 0, APIKeyEnc: "SOME-CIPHER-TEXT"}
 	if err := normalizeImportedChannelKey(&k, allowed, func(string) error {
 		return testError("坏密文")
 	}); err == nil {

@@ -20,8 +20,8 @@ type Candidate struct {
 	Binding        model.ChannelModel
 	ChannelKeyID   uint
 	ChannelKeyName string
-	// ChannelKeyProtocol 是该凭据自己声明的出站协议；空串表示跟随渠道协议。
-	// 真正转发与日志一律走 UpstreamProtocol()，不能在别处直接读 Channel.Protocol。
+	// ChannelKeyProtocol 是该凭据显式声明的出站协议（必填，不继承渠道）。
+	// 转发与日志一律走 UpstreamProtocol()，不能读 Channel.Protocol。
 	ChannelKeyProtocol string
 	APIKeyPlain        string
 	// Available 表示当前时刻是否在渠道的可用时段内。
@@ -44,11 +44,10 @@ type Candidate struct {
 // EgressProxyID 统一使用渠道级代理；模型条目不再单独指定代理。
 func (c Candidate) EgressProxyID() uint { return c.Channel.ProxyID }
 
-// UpstreamProtocol 返回这把凭据实际出站使用的协议：凭据级协议非空时覆盖
-// 渠道协议，空串跟随渠道。转换、鉴权头、响应转换与日志口径统一走这里
-// （判据只有 model.EffectiveChannelProtocol 一处）。
+// UpstreamProtocol 返回这把凭据出站使用的协议：只取凭据自己的 ChannelKeyProtocol，
+// 绝不回退到 Channel.Protocol（渠道默认上游协议功能已取消）。
 func (c Candidate) UpstreamProtocol() string {
-	return model.EffectiveChannelProtocol(c.Channel.Protocol, c.ChannelKeyProtocol)
+	return c.ChannelKeyProtocol
 }
 
 // Router 负责按密钥的模型渠道路由挑选候选渠道，并给出故障转移顺序。
@@ -84,11 +83,9 @@ type CandidateQuery struct {
 	// 空表示不按密钥限制（探测、部分测试路径）——候选取全部能跑这个模型的渠道。
 	// 非空时只在列表内的渠道中选，且排序以列表顺序为第一优先（见 sortCandidates）。
 	AllowedChannels []uint
-	// RequireProtocols 限定候选凭据**实际出站协议**（凭据级协议非空时覆盖渠道
-	// 协议，空串跟随渠道；图像/音频等直通端点用）：这些端点不做协议转换，
-	// Anthropic / Gemini 协议凭据根本无法受理 —— 在 SQL 粗筛层就排除，
-	// 而不是靠转发层失败。
-	// 空表示不限制（对话端点的行为不变）。
+	// RequireProtocols 限定候选凭据实际出站协议（即 channel_keys.protocol）：
+	// 直通端点只放行能直接受理的协议，密钥级「限定上游协议」也走这里。
+	// 空表示不限制（对话端点默认的宽协议集由 api.chatChannelProtocols 给出）。
 	RequireProtocols []string
 	// Exclude 指定已试过的渠道凭据 ID；同一渠道的其他凭据仍可接管。
 	Exclude []uint
@@ -103,7 +100,7 @@ type candidateRow struct {
 	KeyID        uint
 	KeyName      string
 	KeyAPIKeyEnc string
-	// KeyProtocol 是凭据自己声明的出站协议（空串跟随渠道）。
+	// KeyProtocol 是凭据自己声明的出站协议（必填）。
 	KeyProtocol string
 }
 
@@ -133,12 +130,10 @@ func (r *Router) queryCandidates(ctx context.Context, q CandidateQuery) ([]candi
 	if len(q.AllowedChannels) > 0 {
 		query = query.Where("channels.id IN ?", q.AllowedChannels)
 	}
-	// 直通端点的协议限定（见 RequireProtocols 注释）。判据是**凭据实际出站
-	// 协议**（凭据协议为空时跟随渠道协议，见 model.ChannelKeyProtocolSQL），
-	// 不是只按 channels.protocol —— 同渠道里一把凭据改成 OpenAI 协议时，
-	// 它也应当能承接直通请求。放进 SQL 而不是 buildCandidates 的内存过滤：
-	// 这属于「凭据根本不能受理」的硬条件，与启用状态同级 —— 粗筛掉的凭据
+	// 协议限定（RequireProtocols / 下游密钥 UpstreamProtocol）按 channel_keys.protocol
+	// 过滤：属于「凭据根本不能受理」的硬条件，与启用状态同级 —— 粗筛掉的凭据
 	// 不进 candidateRow，也不会出现在「无可用渠道」的可用性统计里迷惑人。
+	// 空协议凭据即使此处未过滤，也会在下方的 buildCandidates 校验中被剔除。
 	if len(q.RequireProtocols) > 0 {
 		query = query.Where(model.ChannelKeyProtocolSQL+" IN ?", q.RequireProtocols)
 	}
@@ -174,12 +169,11 @@ func (r *Router) buildCandidates(rows []candidateRow, q CandidateQuery, now time
 			}
 		}
 		binding := model.ChannelModel{ID: rw.BindingID, ChannelID: rw.ID, PublicName: rw.PublicName, UpstreamName: rw.UpstreamName, Enabled: true}
-		// 凭据协议必须合法（空串 = 跟随渠道）。手工改库或损坏数据里的未知
-		// 协议不能静默落到默认 OpenAI 转换上 —— 那会把请求发到上游不认识的
-		// 形状，排障方向完全跑偏。与坏密文凭据一样剔出本轮并留日志。
-		if rw.KeyProtocol != "" && !model.ValidChannelKeyProtocol(rw.KeyProtocol) {
+		// 凭据协议必须非空且合法。空串或未知协议（手工改库、损坏数据、迁移前旧行）
+		// 绝不能静默落到渠道协议或默认 OpenAI 转换上 —— 直接剔出本轮并留告警日志。
+		if !model.ValidChannelKeyProtocol(rw.KeyProtocol) {
 			if r.logger != nil {
-				r.logger.Warn("渠道凭据协议非法，已从候选中剔除",
+				r.logger.Warn("渠道凭据协议为空或非法，已从候选中剔除",
 					"channel_id", rw.ID, "channel", rw.Name,
 					"key_id", rw.KeyID, "key_name", rw.KeyName, "protocol", rw.KeyProtocol)
 			}

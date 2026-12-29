@@ -2,7 +2,12 @@ package api
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/gin-gonic/gin"
 
 	"llm-relay/internal/model"
 )
@@ -43,6 +48,28 @@ func TestDiscoveryURL(t *testing.T) {
 		const root = "https://upstream.invalid"
 		if got := discoveryURL(root+tc.base, tc.protocol); got != root+tc.want {
 			t.Errorf("%s: %s, want %s", tc.protocol, got, root+tc.want)
+		}
+	}
+}
+
+// 模型发现按单把密钥协议探测：protocol 未传或为空必须直接 400，不再回退渠道协议。
+func TestDiscoverUnsavedChannelModelsRequiresExplicitProtocol(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	s := &Server{}
+	r := gin.New()
+	r.POST("/channels/models/discover", s.discoverUnsavedChannelModels)
+	for _, body := range []string{
+		`{"base_url":"https://example.com"}`,
+		`{"base_url":"https://example.com","protocol":""}`,
+		`{"base_url":"https://example.com","protocol":"   "}`,
+		`{"base_url":"https://example.com","protocol":"not-a-protocol"}`,
+	} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/channels/models/discover", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("body=%s 应返回 400，实际 %d: %s", body, w.Code, w.Body.String())
 		}
 	}
 }

@@ -12,8 +12,8 @@ import (
 	"llm-relay/internal/model"
 )
 
-// Candidate.UpstreamProtocol 的判据：凭据级协议非空时覆盖渠道协议，
-// 空串跟随渠道协议。转发、鉴权头、响应转换与日志都走这一个出口。
+// Candidate.UpstreamProtocol 的判据：只返回凭据自己的 ChannelKeyProtocol，
+// 永不回退 Channel.Protocol（渠道默认上游协议功能已取消）。
 func TestCandidateUpstreamProtocol(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -21,12 +21,12 @@ func TestCandidateUpstreamProtocol(t *testing.T) {
 		key     string
 		want    string
 	}{
-		{"凭据空串跟随渠道（anthropic）", model.ProtocolAnthropic, "", model.ProtocolAnthropic},
-		{"凭据空串跟随渠道（openai）", model.ProtocolOpenAIChat, "", model.ProtocolOpenAIChat},
-		{"凭据覆盖渠道为 openai-chat", model.ProtocolAnthropic, model.ProtocolOpenAIChat, model.ProtocolOpenAIChat},
-		{"渠道 openai 被凭据改成 anthropic", model.ProtocolOpenAIChat, model.ProtocolAnthropic, model.ProtocolAnthropic},
-		{"凭据覆盖为 gemini", model.ProtocolOpenAIChat, model.ProtocolGemini, model.ProtocolGemini},
-		{"凭据覆盖为 responses", model.ProtocolAnthropic, model.ProtocolOpenAIResponses, model.ProtocolOpenAIResponses},
+		{"空凭据协议即使渠道有协议也返回空串（不回退）", model.ProtocolAnthropic, "", ""},
+		{"空凭据协议且渠道 openai-chat 也返回空串", model.ProtocolOpenAIChat, "", ""},
+		{"渠道 anthropic 但凭据 openai-chat", model.ProtocolAnthropic, model.ProtocolOpenAIChat, model.ProtocolOpenAIChat},
+		{"渠道 openai 但凭据 anthropic", model.ProtocolOpenAIChat, model.ProtocolAnthropic, model.ProtocolAnthropic},
+		{"凭据 gemini 与渠道无关", model.ProtocolOpenAIChat, model.ProtocolGemini, model.ProtocolGemini},
+		{"凭据 responses 与渠道无关", model.ProtocolAnthropic, model.ProtocolOpenAIResponses, model.ProtocolOpenAIResponses},
 	}
 	for _, c := range cases {
 		cand := Candidate{Channel: model.Channel{Protocol: c.channel}, ChannelKeyProtocol: c.key}
@@ -36,25 +36,26 @@ func TestCandidateUpstreamProtocol(t *testing.T) {
 	}
 }
 
-// buildCandidates 要把凭据协议带进候选；非法协议（手工改库、损坏数据）
-// 必须像坏密文一样剔出去并留日志，不能静默按 OpenAI 形状发往上游。
+// buildCandidates 要把凭据协议带进候选；空协议或非法协议（手工改库、损坏数据、迁移前旧行）
+// 必须像坏密文一样剔出去并留日志，绝不回退渠道协议或静默按 OpenAI 形状发往上游。
 func TestBuildCandidatesKeepsAndValidatesKeyProtocol(t *testing.T) {
 	// logger 置空同时钉住告警路径不依赖日志器存在。
 	r := &Router{state: NewChannelState()}
 	rows := []candidateRow{
-		{Channel: model.Channel{ID: 5, Name: "ch", Protocol: model.ProtocolAnthropic}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 11, KeyName: "follow"},
-		{Channel: model.Channel{ID: 5, Name: "ch", Protocol: model.ProtocolAnthropic}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 12, KeyName: "override", KeyProtocol: model.ProtocolOpenAIChat},
-		{Channel: model.Channel{ID: 5, Name: "ch", Protocol: model.ProtocolOpenAIChat}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 13, KeyName: "bogus", KeyProtocol: "not-a-protocol"},
+		{Channel: model.Channel{ID: 5, Name: "ch", Protocol: model.ProtocolAnthropic}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 11, KeyName: "empty", KeyProtocol: ""},
+		{Channel: model.Channel{ID: 5, Name: "ch", Protocol: model.ProtocolAnthropic}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 12, KeyName: "explicit", KeyProtocol: model.ProtocolAnthropic},
+		{Channel: model.Channel{ID: 5, Name: "ch", Protocol: model.ProtocolAnthropic}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 13, KeyName: "override", KeyProtocol: model.ProtocolOpenAIChat},
+		{Channel: model.Channel{ID: 5, Name: "ch", Protocol: model.ProtocolOpenAIChat}, PublicName: "m", UpstreamName: "up", BindingID: 50, KeyID: 14, KeyName: "bogus", KeyProtocol: "not-a-protocol"},
 	}
 	got := r.buildCandidates(rows, CandidateQuery{PublicModel: "m"}, time.Now())
 	if len(got) != 2 {
-		t.Fatalf("非法凭据协议应被剔除，期望 2 条候选，实际 %d: %+v", len(got), got)
+		t.Fatalf("空协议或非法协议凭据都应被剔除，期望 2 条候选，实际 %d: %+v", len(got), got)
 	}
-	if got[0].ChannelKeyProtocol != "" || got[0].UpstreamProtocol() != model.ProtocolAnthropic {
-		t.Errorf("跟随渠道的凭据实际协议应为 anthropic，实际 raw=%q effective=%q", got[0].ChannelKeyProtocol, got[0].UpstreamProtocol())
+	if got[0].ChannelKeyID != 12 || got[0].UpstreamProtocol() != model.ProtocolAnthropic {
+		t.Errorf("第一条有效凭据应是显式 anthropic，实际 id=%d protocol=%q", got[0].ChannelKeyID, got[0].UpstreamProtocol())
 	}
-	if got[1].ChannelKeyProtocol != model.ProtocolOpenAIChat || got[1].UpstreamProtocol() != model.ProtocolOpenAIChat {
-		t.Errorf("覆盖协议应带到候选并生效，实际 raw=%q effective=%q", got[1].ChannelKeyProtocol, got[1].UpstreamProtocol())
+	if got[1].ChannelKeyID != 13 || got[1].ChannelKeyProtocol != model.ProtocolOpenAIChat || got[1].UpstreamProtocol() != model.ProtocolOpenAIChat {
+		t.Errorf("第二条有效凭据应是指定 openai-chat，实际 %+v", got[1])
 	}
 }
 
@@ -253,10 +254,11 @@ func TestProbeEmbeddingsUsesNativeEndpoint(t *testing.T) {
 		t.Errorf("多段文本块应拼成 input，实际 %s", gotBody)
 	}
 
-	// 渠道 openai-chat + 凭据空串（跟随渠道）：探测仍走通用对话路径（不做 embeddings 特例）。
+	// 渠道列写成 anthropic、凭据自身是 openai-chat：探测必须按凭据协议走通用对话路径
+	//（既不做 embeddings 特例，也不受渠道旧 protocol 影响）。
 	candChat := Candidate{
-		Channel:            model.Channel{Protocol: model.ProtocolOpenAIChat, BaseURL: srv.URL},
-		ChannelKeyProtocol: "",
+		Channel:            model.Channel{Protocol: model.ProtocolAnthropic, BaseURL: srv.URL},
+		ChannelKeyProtocol: model.ProtocolOpenAIChat,
 		Binding:            model.ChannelModel{PublicName: "chat-m", UpstreamName: "up-m"},
 		APIKeyPlain:        "sk-chat",
 	}

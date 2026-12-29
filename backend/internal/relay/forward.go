@@ -221,8 +221,8 @@ func (f *Forwarder) Do(
 			return nil, fmt.Errorf("改写请求体失败: %w", err)
 		}
 		if !direct {
-			// 出站协议转换：站内统一是 OpenAI Chat，凭据实际出站协议（凭据级
-			// 协议非空时覆盖渠道协议，空串跟随渠道）声明的才是上游协议。
+			// 出站协议转换：站内统一是 OpenAI Chat，凭据自己的 protocol
+			// （cand.UpstreamProtocol()）才是上游协议，与渠道旧 protocol 列无关。
 			// 路径也要一起换（Anthropic 是 /v1/messages，Gemini 的模型名在路径里）。
 			// 直通请求跳过：body 原样、路径原样（见函数头注释）。
 			path, body, err = convert.UpstreamRequest(cand.UpstreamProtocol(), upstreamPath, body, cand.Binding.UpstreamName)

@@ -237,9 +237,9 @@ func TestChannelProbeModelNotFound(t *testing.T) {
 	defer db.Delete(&binding)
 	keys := []model.ChannelKey{
 		{Name: "GPT", Protocol: model.ProtocolOpenAIResponses, Enabled: true, Models: model.StringList{}},
-		{Name: "other", Enabled: true, Models: model.StringList{"other"}},
-		{Name: "disabled", Enabled: false, Models: model.StringList{public}},
-		{Name: "DeepSeek", Enabled: true, Models: model.StringList{public}},
+		{Name: "other", Protocol: model.ProtocolOpenAIChat, Enabled: true, Models: model.StringList{"other"}},
+		{Name: "disabled", Protocol: model.ProtocolOpenAIChat, Enabled: false, Models: model.StringList{public}},
+		{Name: "DeepSeek", Protocol: model.ProtocolOpenAIChat, Enabled: true, Models: model.StringList{public}},
 	}
 	for i := range keys {
 		keys[i].ChannelID, keys[i].Priority = ch.ID, i+1

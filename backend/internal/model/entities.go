@@ -28,11 +28,14 @@ const (
 // 两条约定：
 //   - 渠道自己声明能跑哪些模型（ChannelModel = 对外名 → 上游名的白名单与映射），
 //     不依赖任何「模型目录」表；
-//   - Protocol 是**上游**协议：客户端无论用哪种协议请求，都会先归一成
-//     OpenAI Chat，再按这里声明的协议转成上游格式（见 relay/forward.go）。
+//   - 出站上游协议由每把 ChannelKey.Protocol 显式声明（不再由渠道统一指定）。
 type Channel struct {
-	ID         uint   `gorm:"primaryKey" json:"id"`
-	Name       string `gorm:"size:128;not null" json:"name"`
+	ID   uint   `gorm:"primaryKey" json:"id"`
+	Name string `gorm:"size:128;not null" json:"name"`
+
+	// Protocol 仅作为旧表与旧备份兼容存储列保留（not null default 'openai-chat'），
+	// 不再充当「默认上游协议」参与路由、转发或模型发现；上游协议由每把
+	// ChannelKey.Protocol 显式指定，仅在迁移旧空协议凭据时读取它一次性固化。
 	Protocol   string `gorm:"size:32;not null;default:openai-chat" json:"protocol"`
 	BaseURL    string `gorm:"size:512;not null" json:"base_url"`
 	APIKeyEnc  string `gorm:"size:2048" json:"-"`
@@ -65,8 +68,9 @@ type Channel struct {
 // ChannelKey 是渠道下的一份上游凭据。Models 为空表示支持该渠道全部模型；
 // 非空时仅支持列出的渠道模型对外名。
 type ChannelKey struct {
-	// Protocol 为空时动态跟随渠道的出站协议。
-	Protocol   string     `gorm:"size:32;not null;default:''" json:"protocol"`
+	// Protocol 是这把凭据唯一的上游协议，必填且必须是 ValidChannelKeyProtocol 允许的非空值。
+	// 不再有「空串跟随渠道」语义；数据库层由迁移保证 NOT NULL 且无默认值。
+	Protocol   string     `gorm:"size:32;not null" json:"protocol"`
 	ID         uint       `gorm:"primaryKey" json:"id"`
 	ChannelID  uint       `gorm:"index;not null;uniqueIndex:idx_channel_key_name" json:"channel_id"`
 	Name       string     `gorm:"size:64;not null;uniqueIndex:idx_channel_key_name" json:"name"`

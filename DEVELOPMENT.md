@@ -506,15 +506,16 @@ vs 一次带 offset 的全表扫描）。但界面上不处理的话，一屏几
 
 ### 渠道多密钥（2026-12）
 
-渠道管理表单用 `keys` 数组和 `models` 同事务保存。模型映射、倍率和并发上限仍属于渠道；每把上游密钥用 `models` 限定可用的对外名。`[]` 表示全部（包括以后新增的模型），新建凭据必须显式传 `models`，更新时省略范围表示保留；删除最后一个指定模型必须同步重选范围或删除凭据。每把凭据的 `protocol` 可覆盖渠道协议；省略时保留原值，显式传 `""` 恢复跟随渠道。转发、模型发现、连通性测试均按实际协议执行。下游调用密钥的 `model_channels` 格式不变。路由先按渠道顺序，再按密钥 `priority, id` 升序，在重试预算内故障转移。
+渠道管理表单用 `keys` 数组和 `models` 同事务保存。模型映射、倍率和并发上限仍属于渠道；每把上游密钥用 `models` 限定可用的对外名。`[]` 表示全部（包括以后新增的模型），新建凭据必须显式传 `models`，更新时省略范围表示保留；删除最后一个指定模型必须同步重选范围或删除凭据。每把凭据的 `protocol` 必填且必须是受支持的协议（新建、整表提交新行、单独编辑均如此；更新已有凭据时省略 `protocol` 保留原值，显式传 `""` 一律返回 400）。渠道级「默认上游协议 / 跟随渠道」已取消：`channels.protocol` 仅作旧表/旧备份兼容存储列保留，保存渠道时不再更新它，路由、转发、模型发现、连通性测试也不读取它（旧客户端走 `api_key` 单密钥兼容语法时才用该字段给目标密钥赋协议）。模型发现的未落库表单端点 `POST /channels/models/discover` 必须显式传所选密钥的 `protocol`。下游调用密钥的 `model_channels` 格式不变。路由先按渠道顺序，再按密钥 `priority, id` 升序，在重试预算内故障转移。
 
 - `GET/POST /channels/:id/keys`、`PUT/DELETE /channels/:id/keys/:key_id` 操作渠道凭据。编辑必须保留原 ID，留空 `api_key` 保持原密文；新建免密凭据显式传 `no_auth: true`。最后一把启用密钥不能停用或删除，暂停整个渠道请使用渠道开关。
 - `GET /channels/:id/models/discover?key_id=…` 和 `POST /channels/:id/test` 的 `key_id` 用于指定凭据；测试模型必须在这把密钥的范围内。管理接口只回显掩码，不回显原密钥。
-- 旧 `channels.api_key_enc` 迁移到默认凭据，运行时只读 `channel_keys`。旧接口 `api_key` 可创建渠道或更新单密钥渠道，多密钥时必须明确指定目标。备份 v2 包含所有上游凭据的密文，兼容导入 v1。备份与 `RELAY_SECRET` 请分开保管。
+- 旧 `channels.api_key_enc` 迁移到默认凭据（`protocol` 固化为当时的 `channels.protocol`），运行时只读 `channel_keys`。旧接口 `api_key` 可创建渠道或更新单密钥渠道（此时请求体的 `protocol` 作为该密钥的新协议），多密钥时必须明确指定目标。备份 v2 包含所有上游凭据的密文，兼容导入 v1 及含空协议（当时跟随渠道）的旧备份。备份与 `RELAY_SECRET` 请分开保管。
 
 #### 多协议混配下的原生直通与严格协议过滤（2026-12-29）
 
-- **凭据实际出站协议唯一口径**：`Candidate.UpstreamProtocol()`（底层 `model.EffectiveChannelProtocol`：凭据 `protocol` 非空覆盖渠道 `protocol`，空串动态跟随渠道）。转换、鉴权头、响应转换、探测、SQL 过滤 `model.ChannelKeyProtocolSQL`、日志 `upstream_protocol` 全部走这一处，绝不直读 `Channel.Protocol`。
+- **凭据上游协议唯一口径**：`Candidate.UpstreamProtocol()` 直接返回 `c.ChannelKeyProtocol`（即 `channel_keys.protocol`）。每把凭据必须显式声明非空合法协议（`model.ValidChannelKeyProtocol`，不含空串），数据库层有 `NOT NULL`、无列默认值及 `CHECK (protocol <> '')` 三重约束；路由 `buildCandidates` 对空串或非法协议一律 fail-closed 剔除，绝不回退 `channels.protocol`。转换、鉴权头、响应转换、探测、SQL 过滤（`model.ChannelKeyProtocolSQL = "channel_keys.protocol"`）与日志 `upstream_protocol` 全部只看凭据自己的协议。
+- **旧库迁移与旧备份兼容**：`Migrate` 在 AutoMigrate 前给极老库补带临时默认 `''` 的 `channel_keys.protocol` 列，随后在 `materializeEmptyChannelKeyProtocols` 中把所有 `protocol = ''` 一次性 `UPDATE` 为当时的 `channels.protocol`（缺失兜底 `openai-chat`），再设 `NOT NULL`、去 `DEFAULT` 并加非空 CHECK；此后修改 `channels.protocol` 对任何已有密钥都不再有任何影响。导入旧备份时，`ChannelKey.protocol` 为空则按备份内对应渠道的 `protocol` 固化并写 warning（渠道旧 `protocol` 本身无效时兜底 `openai-chat`）。
 - **下游调用密钥级「限定上游协议」`api_keys.upstream_protocol`**：默认 `''` = 不限制（保留存量跨协议转换与故障转移）。非空（`model.ValidAPIKeyUpstreamProtocol`：对话类协议集合，不含 `openai-embeddings`）时写入 `RelayRequest.RequireProtocols = [pin]`，在候选 SQL 层过滤。因此**首跳、故障重试、凭据冷却接管、可用模型提示、`/v1/models`** 全部只看到实际出站为该协议的凭据，绝不会因 Responses 密钥 401/429 冷却而滑到同渠道的 Chat 密钥。若该限定与端点能力集不兼容（如限定 Anthropic 调图像直通），`api.requiredProtocolsFor` 在转发前直接回 400。备份导出/导入自动携带该字段（导入遇到非法值降级为空串并写 warning）。
 - **Responses→Responses 原生直通**：当入站为 `openai-responses`、`UpstreamPath` 为对话路径且该候选 `UpstreamProtocol() == openai-responses` 时，`Service.Relay` 传 `req.InboundBody` + `nativePassthrough=true` 给 `Forwarder.Do`：路径 `/v1/responses`、`RewriteModel` 只浅改顶层 `model`（**强制不注入 `stream_options.include_usage`**），响应 JSON 与 SSE 原样回传（`Attempt.Passthrough` 与 `RelayResult.Passthrough` 置位，handler 用 `convert.NewPassthrough` 回写，不再过 `NewResponsesTranslator`）。每一跳独立判定，未限定密钥若 Responses 候选失败而落到 Chat 候选，该跳自动改用通用语 Chat 报文并标 `Passthrough=false`。
 - **惰性通用语归一化**：`/v1/responses` 入站不再在 `relayRequest` 入口无条件 `ResponsesRequestToOpenAIChat`（否则 `previous_response_id` 会提前 400，连 Responses 上游都到不了）。入口令 `req.Body=nil` 并挂 `req.BuildChatBody`：原生 Responses 候选完全不触碰它；只有落到非 Responses 候选时才构造并缓存进 `req.Body`；若转换报 `ErrUnsupportedContent` 则直接返回 400 且不记渠道失败（**绝不静默丢弃 `previous_response_id` 后把残缺上下文发给 Chat 上游**）。

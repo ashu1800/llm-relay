@@ -143,7 +143,7 @@ func TestIsProtocolPassthroughMatrix(t *testing.T) {
 	}
 	for _, c := range cases {
 		req := &RelayRequest{InboundProto: c.inbound, UpstreamPath: c.path, Direct: c.direct}
-		cand := Candidate{Channel: model.Channel{Protocol: c.upstream}}
+		cand := Candidate{Channel: model.Channel{Protocol: "ignored-channel-proto"}, ChannelKeyProtocol: c.upstream}
 		if got := isProtocolPassthrough(req, cand, c.nativePT); got != c.want {
 			t.Errorf("%s：got=%v want=%v", c.name, got, c.want)
 		}

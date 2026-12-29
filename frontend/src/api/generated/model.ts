@@ -182,12 +182,16 @@ export const PayloadStoreNone = "none";
  * 两条约定：
  *   - 渠道自己声明能跑哪些模型（ChannelModel = 对外名 → 上游名的白名单与映射），
  *     不依赖任何「模型目录」表；
- *   - Protocol 是**上游**协议：客户端无论用哪种协议请求，都会先归一成
- *     OpenAI Chat，再按这里声明的协议转成上游格式（见 relay/forward.go）。
+ *   - 出站上游协议由每把 ChannelKey.Protocol 显式声明（不再由渠道统一指定）。
  */
 export interface Channel {
   id: number /* uint */;
   name: string;
+  /**
+   * Protocol 仅作为旧表与旧备份兼容存储列保留（not null default 'openai-chat'），
+   * 不再充当「默认上游协议」参与路由、转发或模型发现；上游协议由每把
+   * ChannelKey.Protocol 显式指定，仅在迁移旧空协议凭据时读取它一次性固化。
+   */
   protocol: string;
   base_url: string;
   api_key_hint: string;
@@ -229,7 +233,8 @@ export interface Channel {
  */
 export interface ChannelKey {
   /**
-   * Protocol 为空时动态跟随渠道的出站协议。
+   * Protocol 是这把凭据唯一的上游协议，必填且必须是 ValidChannelKeyProtocol 允许的非空值。
+   * 不再有「空串跟随渠道」语义；数据库层由迁移保证 NOT NULL 且无默认值。
    */
   protocol: string;
   id: number /* uint */;

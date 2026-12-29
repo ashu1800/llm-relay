@@ -175,9 +175,9 @@ func TestResponsesPinAndNativePassthroughPG(t *testing.T) {
 		return n
 	}
 
-	// ---- 库夹具：渠道默认协议故意设成 openai-chat ----
-	// Responses 凭据显式覆盖 protocol=openai-responses；Chat 凭据 protocol=""（跟随渠道）。
-	// 这样同时验证了 EffectiveChannelProtocol 的「覆盖」与「跟随渠道」两路在严格过滤下都不出错。
+	// ---- 库夹具：渠道旧 protocol 列故意设成 openai-chat，不影响凭据各自协议 ----
+	// Responses 凭据显式 protocol=openai-responses；Chat 凭据显式 protocol=openai-chat。
+	// 两者都写死自己的协议，路由只看 channel_keys.protocol。
 	ch := model.Channel{
 		Name: "itest-pin-channel", BaseURL: up.URL, Currency: model.CurrencyUSD,
 		Enabled: true, Protocol: model.ProtocolOpenAIChat, HealthStatus: "unknown",
@@ -198,7 +198,7 @@ func TestResponsesPinAndNativePassthroughPG(t *testing.T) {
 		Models: model.StringList{"itest-pin-mix"},
 	}
 	keyChat := model.ChannelKey{
-		ChannelID: ch.ID, Name: "chat-cred-follow", Protocol: "",
+		ChannelID: ch.ID, Name: "chat-cred", Protocol: model.ProtocolOpenAIChat,
 		APIKeyEnc: encKey("sk-itest-pin-chat"), APIKeyHint: "sk-****chat", Enabled: true, Priority: 2, Models: model.StringList{},
 	}
 	if err := db.Create(&keyResp).Error; err != nil {
