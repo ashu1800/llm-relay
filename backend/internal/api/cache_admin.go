@@ -50,7 +50,13 @@ func registerCacheRoutes(admin *gin.RouterGroup, s *Server) {
 // 的响应没有「同一请求同一答案」的语义基础（图像生成天然随机），embeddings
 // 虽然确定但量小频低，都不值得进 v1。
 func profileCacheable(p *inboundProfile) bool {
-	return !p.Direct && p != profileEmbeddings
+	// /v1/responses 排除在通用响应缓存之外：Responses 原生直通返回的是上游原生
+	// JSON / SSE（含 encrypted_content、item id、store 等状态），而本缓存存的是
+	// 归一化 Chat 体并按入站协议重放。两者混用会出现两类静默退化：
+	//   1) 限定原生 Responses 的请求命中了早前 Chat 往返转换存下的缓存，拿到降级语义；
+	//   2) 原生 Responses 缓存体被当成 Chat 喂给 Translator，解出空 output。
+	// 缓存默认关闭且按密钥显式开启，Responses 请求不走它是安全且可预期的口径。
+	return !p.Direct && p != profileEmbeddings && p != profileOpenAIResponses
 }
 
 // cacheKeyOf 计算请求的缓存键。参数与 cache.CacheKey 一一对应：

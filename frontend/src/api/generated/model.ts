@@ -379,6 +379,14 @@ export interface APIKey {
    */
   cache_enabled: boolean;
   /**
+   * UpstreamProtocol 限定这把下游调用密钥只能路由到哪类出站协议的上游凭据。
+   * 空串 = 不限制（保持跨协议转换与跨协议故障转移能力）；非空时按凭据实际出站
+   * 协议（凭据 protocol 非空优先，否则取渠道 protocol）在路由 SQL 层过滤，
+   * 首跳、故障重试、冷却接管与 /v1/models 全部只命中该协议，绝不跨协议降级。
+   * 可选值见 ValidAPIKeyUpstreamProtocol。
+   */
+  upstream_protocol: string;
+  /**
    * ModelRoutes 是每个模型的候选渠道优先级：{"模型名": [渠道ID按优先级升序]}。
    * 分组已移除（2026-10-26 破坏性重构）：转发时在「白名单含该模型的启用渠道」
    * 与本表条目的交集内、按列表顺序做故障转移 —— 顺序完全由密钥自己决定，
@@ -409,8 +417,22 @@ export interface RequestLog {
   api_key_name: string;
   channel_id: number /* uint */;
   channel_name: string;
+  /**
+   * ChannelKeyID / ChannelKeyName 是最终承接本次应答（或最后一次有应答失败）
+   * 的上游凭据快照。只记渠道 ID 的话，同渠道多把密钥、尤其不同协议的密钥
+   * 之间切换时，日志看不出到底用的是哪一把（以前只把失败尝试的密钥写进 RetryTrail）。
+   */
+  channel_key_id: number /* uint */;
+  channel_key_name: string;
   inbound_protocol: string;
   upstream_protocol: string;
+  /**
+   * ProtocolPassthrough 记录本次应答是否真的绕过了协议转换、按上游原生报文直通。
+   * 不能靠 inbound_protocol == upstream_protocol 判断：Responses→Responses 在
+   * 引入原生直通前也会先转 Chat 再转回 Responses，协议名相等但内容经过往返有损转换。
+   * 不加 gorm default（规则 11）；列由 migrateLegacySchema 以 DEFAULT false 补齐。
+   */
+  protocol_passthrough: boolean;
   model_requested: string;
   model_upstream: string;
   /**

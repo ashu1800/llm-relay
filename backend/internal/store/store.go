@@ -271,6 +271,27 @@ func (s *Store) migrateLegacySchema() error {
 		slog.Info("密钥表已补充「响应缓存」列（既有密钥默认不缓存）")
 	}
 
+	// api_keys.upstream_protocol（默认 '' = 不限制，保持存量跨协议路由）与
+	// request_logs 的上游凭据/真实直通快照列：均先在老表上以 NOT NULL DEFAULT 补齐，
+	// 避免 AutoMigrate 在已有数据的表上直接 ADD COLUMN ... NOT NULL 被拒。
+	if s.hasTable("api_keys") && !s.hasColumn("api_keys", "upstream_protocol") {
+		if err := s.db.Exec(
+			"ALTER TABLE api_keys ADD COLUMN upstream_protocol varchar(32) NOT NULL DEFAULT ''").Error; err != nil {
+			return fmt.Errorf("迁移 api_keys.upstream_protocol 失败: %w", err)
+		}
+	}
+	if s.hasTable("request_logs") {
+		for _, stmt := range []string{
+			"ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS channel_key_id bigint NOT NULL DEFAULT 0",
+			"ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS channel_key_name varchar(64) NOT NULL DEFAULT ''",
+			"ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS protocol_passthrough boolean NOT NULL DEFAULT false",
+		} {
+			if err := s.db.Exec(stmt).Error; err != nil {
+				return fmt.Errorf("迁移 request_logs 上游凭据/直通标记列失败: %w", err)
+			}
+		}
+	}
+
 	// model_pricings 是**最早一代**的定价表（模型名 → 单价），比「价格挂渠道」
 	// 还早。这段只在极老库上触发，且必须与新结构互斥：一旦 model_prices
 	// 已存在，channel_models 上的四个单价列可能已被删掉，此时任何 UPDATE

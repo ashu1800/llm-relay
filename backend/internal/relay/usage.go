@@ -182,9 +182,18 @@ func NormalizeUsage(raw map[string]any) Usage {
 	}
 
 	// ---- 推理 token ----
+	// completion_tokens_details 是 Chat 口径；output_tokens_details 是 Responses 原生口径。
+	// 两者互斥出现，用 firstNonZero 而不是相加，避免某中转同时回两套键时把推理量翻倍。
+	reasoningDetails := 0
 	if d, ok := raw["completion_tokens_details"].(map[string]any); ok {
-		u.ReasoningTokens += getInt(d, "reasoning_tokens")
+		reasoningDetails = getInt(d, "reasoning_tokens")
 	}
+	if reasoningDetails == 0 {
+		if d, ok := raw["output_tokens_details"].(map[string]any); ok {
+			reasoningDetails = getInt(d, "reasoning_tokens")
+		}
+	}
+	u.ReasoningTokens += reasoningDetails
 	u.ReasoningTokens += getInt(raw, "thoughtsTokenCount")
 
 	// 子集型缓存字段已计入 PromptTokens，这里换算成并列语义

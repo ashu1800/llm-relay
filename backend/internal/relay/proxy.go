@@ -367,18 +367,28 @@ func escapeQuotes(s string) string {
 type UsageTee struct {
 	// splitter 复用 convert 包的行切分器：同样的逻辑此前在这里和 convert
 	// 各写了一份，内存上限的修复很容易只落到其中一处。
-	splitter convert.LineSplitter
-	usage    Usage
-	gotAny   bool
-	total    int
-	onUsage  func(Usage)
+	splitter  convert.LineSplitter
+	usage     Usage
+	gotAny    bool
+	total     int
+	streamErr string
+	onUsage   func(Usage)
 }
 
 // usageNeedle 是 handleLine 粗筛用的子串（见其注释）。
-var usageNeedle = []byte("usage")
+var (
+	usageNeedle  = []byte("usage")
+	failedNeedle = []byte("response.failed")
+	errorNeedle  = []byte(`"error"`)
+)
 
 // Bytes 返回已透传的字节数，供缺少 usage 时兜底估算输出长度。
 func (t *UsageTee) Bytes() int { return t.total }
+
+// StreamError 返回原生直通流里观测到的上游失败事件（response.failed / type=error）。
+// 直通模式不把该事件改写或拦截（客户端会原样收到上游的终止事件），只用它把日志
+// 状态如实记为失败、并阻止把失败流写进缓存。
+func (t *UsageTee) StreamError() string { return t.streamErr }
 
 // NewUsageTee 构造旁路解析器。
 func NewUsageTee(onUsage func(Usage)) *UsageTee {
@@ -416,11 +426,11 @@ func (t *UsageTee) handleLine(line []byte) {
 	if payload[0] != '{' {
 		return
 	}
-	// 粗筛：三种来源的键（usage / usageMetadata / message.usage）都含 "usage"
-	// 子串。99% 的 delta 分片根本没有用量，为它们做全量 JSON 解析纯属浪费
-	// —— 每分片一次 map 分配，长流就是几百次。子串不命中直接跳过，
-	// 误报（正文里恰好写了 "usage"）只是多付一次原要付的解析，不会漏。
-	if !bytes.Contains(payload, usageNeedle) {
+	// 粗筛：绝大多数 delta 分片既无 usage 也不是终止/错误事件，直接跳过，
+	// 免去每分片一次 JSON 解析。子串误报只是多付一次解析，不会漏。
+	if !bytes.Contains(payload, usageNeedle) &&
+		!bytes.Contains(payload, failedNeedle) &&
+		!bytes.Contains(payload, errorNeedle) {
 		return
 	}
 	var event map[string]any
@@ -428,11 +438,46 @@ func (t *UsageTee) handleLine(line []byte) {
 		return
 	}
 
+	if t.streamErr == "" {
+		switch event["type"] {
+		case "response.failed":
+			msg := ""
+			if r, ok := event["response"].(map[string]any); ok {
+				if e, ok := r["error"].(map[string]any); ok {
+					msg, _ = e["message"].(string)
+				}
+			}
+			if msg == "" {
+				msg = "上游生成失败（response.failed）"
+			}
+			t.streamErr = msg
+		case "error":
+			msg := ""
+			if e, ok := event["error"].(map[string]any); ok {
+				msg, _ = e["message"].(string)
+			}
+			if msg == "" {
+				msg, _ = event["message"].(string)
+			}
+			if msg == "" {
+				msg = "上游流式响应报错"
+			}
+			t.streamErr = msg
+		}
+	}
+
 	merged := false
 	// OpenAI 风格：usage 在事件顶层
 	if raw, ok := event["usage"].(map[string]any); ok {
 		t.mergeUsage(NormalizeUsage(raw))
 		merged = true
+	}
+	// OpenAI Responses 原生风格：usage 包在 response.completed 等事件的 response 字段里
+	if r, ok := event["response"].(map[string]any); ok {
+		if raw, ok := r["usage"].(map[string]any); ok {
+			t.mergeUsage(NormalizeUsage(raw))
+			merged = true
+		}
 	}
 	// Gemini 风格
 	if raw, ok := event["usageMetadata"].(map[string]any); ok {

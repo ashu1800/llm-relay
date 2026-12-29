@@ -512,6 +512,18 @@ vs 一次带 offset 的全表扫描）。但界面上不处理的话，一屏几
 - `GET /channels/:id/models/discover?key_id=…` 和 `POST /channels/:id/test` 的 `key_id` 用于指定凭据；测试模型必须在这把密钥的范围内。管理接口只回显掩码，不回显原密钥。
 - 旧 `channels.api_key_enc` 迁移到默认凭据，运行时只读 `channel_keys`。旧接口 `api_key` 可创建渠道或更新单密钥渠道，多密钥时必须明确指定目标。备份 v2 包含所有上游凭据的密文，兼容导入 v1。备份与 `RELAY_SECRET` 请分开保管。
 
+#### 多协议混配下的原生直通与严格协议过滤（2026-12-29）
+
+- **凭据实际出站协议唯一口径**：`Candidate.UpstreamProtocol()`（底层 `model.EffectiveChannelProtocol`：凭据 `protocol` 非空覆盖渠道 `protocol`，空串动态跟随渠道）。转换、鉴权头、响应转换、探测、SQL 过滤 `model.ChannelKeyProtocolSQL`、日志 `upstream_protocol` 全部走这一处，绝不直读 `Channel.Protocol`。
+- **下游调用密钥级「限定上游协议」`api_keys.upstream_protocol`**：默认 `''` = 不限制（保留存量跨协议转换与故障转移）。非空（`model.ValidAPIKeyUpstreamProtocol`：对话类协议集合，不含 `openai-embeddings`）时写入 `RelayRequest.RequireProtocols = [pin]`，在候选 SQL 层过滤。因此**首跳、故障重试、凭据冷却接管、可用模型提示、`/v1/models`** 全部只看到实际出站为该协议的凭据，绝不会因 Responses 密钥 401/429 冷却而滑到同渠道的 Chat 密钥。若该限定与端点能力集不兼容（如限定 Anthropic 调图像直通），`api.requiredProtocolsFor` 在转发前直接回 400。备份导出/导入自动携带该字段（导入遇到非法值降级为空串并写 warning）。
+- **Responses→Responses 原生直通**：当入站为 `openai-responses`、`UpstreamPath` 为对话路径且该候选 `UpstreamProtocol() == openai-responses` 时，`Service.Relay` 传 `req.InboundBody` + `nativePassthrough=true` 给 `Forwarder.Do`：路径 `/v1/responses`、`RewriteModel` 只浅改顶层 `model`（**强制不注入 `stream_options.include_usage`**），响应 JSON 与 SSE 原样回传（`Attempt.Passthrough` 与 `RelayResult.Passthrough` 置位，handler 用 `convert.NewPassthrough` 回写，不再过 `NewResponsesTranslator`）。每一跳独立判定，未限定密钥若 Responses 候选失败而落到 Chat 候选，该跳自动改用通用语 Chat 报文并标 `Passthrough=false`。
+- **惰性通用语归一化**：`/v1/responses` 入站不再在 `relayRequest` 入口无条件 `ResponsesRequestToOpenAIChat`（否则 `previous_response_id` 会提前 400，连 Responses 上游都到不了）。入口令 `req.Body=nil` 并挂 `req.BuildChatBody`：原生 Responses 候选完全不触碰它；只有落到非 Responses 候选时才构造并缓存进 `req.Body`；若转换报 `ErrUnsupportedContent` 则直接返回 400 且不记渠道失败（**绝不静默丢弃 `previous_response_id` 后把残缺上下文发给 Chat 上游**）。
+- **计量与流内错误**：`NormalizeUsage` 增加读 `output_tokens_details.reasoning_tokens`（与 Chat 的 `completion_tokens_details` 用 firstNonZero 防双计）；`UsageTee` 增加识别 `event.response.usage`（`response.completed` 等）与旁路记录 `StreamError()`（`response.failed` / `type=error`）。流内 `response.failed` 字节原样透传给客户端（绝不补 `response.completed`），但日志状态记 502。上游 HTTP 错误体在 Responses→Responses 链路原样透传，保留 `error.code`（如 `context_length_exceeded`）。
+- **缓存与日志防误导**：
+  - `profileCacheable` 排除 `profileOpenAIResponses`：通用缓存存的是归一化 Chat 体，若混入原生 Responses 报文，重放给 Chat Translator 会解出空 `output`；若限定 Responses 的请求命中了 Chat 往返存下的缓存，又会造成变相协议降级。
+  - `request_logs` 新增 `channel_key_id` / `channel_key_name`（最终应答对应的上游凭据，以前只记失败链路里的密钥，第一跳成功时查不到用的是哪把）、`protocol_passthrough`（是否真字节直通；`openai-chat`/`custom` 同协议对话且响应未经改写器时也为 true）、`retry_trail.steps[].upstream_protocol`（每次失败尝试的出站协议）。前端 `components/protocolFlow.ts` 的 `protocolFlowView` 统一决定标签：只有 `protocol_passthrough=true` 才显示「原协议直通」，协议名相等但未直通显示「经通用语处理」，不再拿 `inbound == upstream` 冒充直通。
+
+
 ### 渠道 API Key 输入框与测试弹窗
 
 - **`autocomplete="new-password"`**：那是一个 `type=password` 的输入框，

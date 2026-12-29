@@ -18,7 +18,7 @@ func TestBackupExportKeepsSecrets(t *testing.T) {
 		Name: "主凭据", APIKeyEnc: "CIPHERTEXT-BLOB", APIKeyHint: "sk-ab...yz",
 		Enabled: true, Models: model.StringList{},
 	}
-	k := model.APIKey{Name: "客户端", KeyPrefix: "sk-local-12", KeyHash: "HASH-BLOB", KeyEnc: "KEY-ENC-BLOB", Enabled: true}
+	k := model.APIKey{Name: "客户端", KeyPrefix: "sk-local-12", KeyHash: "HASH-BLOB", KeyEnc: "KEY-ENC-BLOB", Enabled: true, UpstreamProtocol: model.ProtocolOpenAIResponses}
 
 	raw, err := json.Marshal(struct {
 		ChannelKeys []channelKeyExport `json:"channel_keys"`
@@ -38,6 +38,7 @@ func TestBackupExportKeepsSecrets(t *testing.T) {
 		`"key_hash":"HASH-BLOB"`,
 		`"key_enc":"KEY-ENC-BLOB"`,
 		`"name":"主凭据"`,
+		`"upstream_protocol":"openai-responses"`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("备份里缺少 %s\n实际内容: %s", want, s)

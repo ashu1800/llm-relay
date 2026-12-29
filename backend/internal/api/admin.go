@@ -929,6 +929,8 @@ type keyPayload struct {
 	// CacheEnabled 是「参与响应缓存」的开关。指针三态与 RateLimitRPM 同理：
 	// 未传不动、传 false 存 false（bool 零值陷阱，见 CacheEnabled 实体注释）
 	CacheEnabled *bool `json:"cache_enabled"`
+	// UpstreamProtocol 限定上游出站协议：指针三态（未传不动、传 "" 恢复不限制）。
+	UpstreamProtocol *string `json:"upstream_protocol"`
 }
 
 // normalizeKeyRoutes 校验并规整「每模型的候选渠道路由」。
@@ -1067,9 +1069,17 @@ func (s *Server) createKey(c *gin.Context) {
 		writeUpstreamError(c, http.StatusInternalServerError, "加密密钥失败: "+err.Error(), "internal_error")
 		return
 	}
+	upstreamPin := ""
+	if p.UpstreamProtocol != nil {
+		upstreamPin = strings.TrimSpace(*p.UpstreamProtocol)
+		if !model.ValidAPIKeyUpstreamProtocol(upstreamPin) {
+			writeUpstreamError(c, http.StatusBadRequest, "不支持的上游协议限定值", "invalid_request_error")
+			return
+		}
+	}
 	k := model.APIKey{
 		Name: p.Name, KeyHash: secure.HashKey(plain), KeyEnc: enc, KeyPrefix: plain[:11],
-		Enabled: true, AllowedModels: models, ModelRoutes: routes,
+		Enabled: true, AllowedModels: models, ModelRoutes: routes, UpstreamProtocol: upstreamPin,
 	}
 	if p.Enabled != nil {
 		k.Enabled = *p.Enabled
@@ -1113,6 +1123,14 @@ func (s *Server) updateKey(c *gin.Context) {
 	}
 	if p.CacheEnabled != nil {
 		updates["cache_enabled"] = *p.CacheEnabled
+	}
+	if p.UpstreamProtocol != nil {
+		pin := strings.TrimSpace(*p.UpstreamProtocol)
+		if !model.ValidAPIKeyUpstreamProtocol(pin) {
+			writeUpstreamError(c, http.StatusBadRequest, "不支持的上游协议限定值", "invalid_request_error")
+			return
+		}
+		updates["upstream_protocol"] = pin
 	}
 	// 白名单与路由是**一对**数据：更新时必须同时提交（模型集合与路由键
 	// 要对得上，单改一边必然产生「有模型没路由」或「路由里有幽灵模型」）。

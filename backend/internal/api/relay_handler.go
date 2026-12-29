@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -59,6 +60,17 @@ func (s *Server) listModels(c *gin.Context) {
 			return
 		}
 		q = q.Where("channels.id IN ?", ids)
+		if len(key.AllowedModels) > 0 {
+			// 必须转成原生 []string：model.StringList 实现了 driver.Valuer（jsonb），
+			// 直接传给 IN ? 会被 GORM 当成单个 jsonb 字符串字面量而不是展开成列表，
+			// PostgreSQL 会报 syntax error at or near "$2"。
+			q = q.Where("channel_models.public_name IN ?", []string(key.AllowedModels))
+		}
+		if pin := strings.TrimSpace(key.UpstreamProtocol); pin != "" {
+			// 与真实转发同一套凭据实际出站协议过滤：限定协议的密钥不该在 /v1/models
+			// 里看到一堆实际会被协议过滤挡掉的模型。
+			q = q.Where(model.ChannelKeyProtocolSQL+" = ?", pin)
+		}
 	}
 
 	type modelRow struct {
@@ -211,10 +223,26 @@ func (s *Server) relayRequest(c *gin.Context, p *inboundProfile, pathModel strin
 
 	// 先把入站载荷归一化成 OpenAI Chat，再交给上游。
 	// 直通端点（Direct）不做归一化：body 就是原始报文，原样转发。
-	body, err := p.translateBody(rawBody, pathModel, pathStream)
-	if err != nil {
-		p.writeError(c, http.StatusBadRequest, "请求体转换失败: "+err.Error(), "invalid_request_error")
-		return
+	// Responses 入站改为惰性归一化：原生 Responses 凭据直接吃 req.InboundBody 直通，
+	// 只有轮到非 Responses 凭据（跨协议转换/容灾）时才在 Service.Relay 内调用 BuildChatBody
+	// 构造通用语报文。这样 previous_response_id 等原生专属参数不会被入口提前 400 拒掉，
+	// 同时一旦真要落到不支持它的 Chat 上游，仍按原语义 400 拒绝、绝不静默丢上下文。
+	var body []byte
+	var buildChatBody func() ([]byte, error)
+	if p == profileOpenAIResponses {
+		buildChatBody = func() ([]byte, error) {
+			return p.translateBody(rawBody, pathModel, pathStream)
+		}
+	} else {
+		body, err = p.translateBody(rawBody, pathModel, pathStream)
+		if err != nil {
+			p.writeError(c, http.StatusBadRequest, "请求体转换失败: "+err.Error(), "invalid_request_error")
+			return
+		}
+	}
+	metaBody := body
+	if len(metaBody) == 0 {
+		metaBody = rawBody
 	}
 
 	// 模型名：默认按 JSON 的 "model" 字段读；multipart 端点走 profile 的
@@ -228,7 +256,7 @@ func (s *Server) relayRequest(c *gin.Context, p *inboundProfile, pathModel strin
 			return
 		}
 	} else {
-		publicModel = relay.ExtractModel(body)
+		publicModel = relay.ExtractModel(metaBody)
 	}
 	if publicModel == "" && pathModel != "" {
 		publicModel = pathModel
@@ -263,6 +291,13 @@ func (s *Server) relayRequest(c *gin.Context, p *inboundProfile, pathModel strin
 		return
 	}
 	allowedChannels := routes[publicModel]
+	requireProtocols, ok := requiredProtocolsFor(p, key)
+	if !ok {
+		p.writeError(c, http.StatusBadRequest,
+			fmt.Sprintf("该密钥限定的上游协议 %s 不支持当前端点，请调整密钥的「限定上游协议」", strings.TrimSpace(key.UpstreamProtocol)),
+			"invalid_request_error")
+		return
+	}
 
 	// 客户端识别：从入站头认出「这次是谁在调」，随日志落一份快照。
 	// 与 ThinkingLevel 同一处采集 —— relay 包不能反向 import api，
@@ -276,21 +311,17 @@ func (s *Server) relayRequest(c *gin.Context, p *inboundProfile, pathModel strin
 		PublicModel:      publicModel,
 		Body:             body,
 		InboundBody:      rawBody,
+		BuildChatBody:    buildChatBody,
 		Headers:          c.Request.Header,
 		ClientIP:         c.ClientIP(),
 		ClientID:         clientID,
 		ClientName:       clientName,
 		ClientUA:         clientUA,
-		Stream:           relay.ExtractStream(body),
+		Stream:           relay.ExtractStream(metaBody),
 		ThinkingLevel:    relay.ExtractThinkingLevel(p.Name, rawBody),
 		AllowedChannels:  allowedChannels,
-		RequireProtocols: chatChannelProtocols,
+		RequireProtocols: requireProtocols,
 		Direct:           p.Direct,
-	}
-	if p.Direct || p == profileEmbeddings {
-		// 直通及向量端点只允许 OpenAI 兼容协议渠道：Anthropic/Gemini 协议的
-		// 转换对图像/音频请求毫无意义，在路由层就排除（见 router.go）
-		req.RequireProtocols = directChannelProtocols
 	}
 	if key != nil {
 		req.APIKeyID = key.ID
@@ -348,7 +379,7 @@ func (s *Server) relayRequest(c *gin.Context, p *inboundProfile, pathModel strin
 			// 截断：网关 502 的 HTML 错误页可达几十 KB，整段回给客户端既难读
 			// 也浪费流量；日志侧另由 BuildLog 兜底，丢不了记录
 			upMsg := relay.TruncateRunes(convert.UpstreamErrorMessage(res.Candidate.UpstreamProtocol(), att.Body), 800)
-			p.writeError(c, att.StatusCode, upMsg, "upstream_error")
+			writeUpstreamHTTPError(c, p, res, att.StatusCode, att.Body, upMsg)
 			s.finalizeLog(req, res, attemptUsage(res), att.StatusCode, upMsg,
 				relay.Timing{FirstByteMs: att.HeaderMs, TotalMs: totalMs}, att.Body, att.Headers)
 			return
@@ -385,7 +416,7 @@ func (s *Server) relayRequest(c *gin.Context, p *inboundProfile, pathModel strin
 		// 抽成一行可读信息再回给客户端，别把整段 JSON 塞进 message 里套娃；
 		// 超长错误体（HTML 错误页等）截到 800 字符，与上面失败链同一出口
 		upMsg := relay.TruncateRunes(convert.UpstreamErrorMessage(res.Candidate.UpstreamProtocol(), att.Body), 800)
-		p.writeError(c, att.StatusCode, upMsg, "upstream_error")
+		writeUpstreamHTTPError(c, p, res, att.StatusCode, att.Body, upMsg)
 		s.finalizeLog(req, res, attemptUsage(res), att.StatusCode,
 			upMsg, relay.Timing{
 				// 非流式分支只量得到响应头时刻（那时整段正文与响应头一起到了），
@@ -414,7 +445,14 @@ func (s *Server) relayRequest(c *gin.Context, p *inboundProfile, pathModel strin
 	}
 	c.Writer.Header().Set("Content-Type", contentType)
 	c.Status(att.StatusCode)
-	tr := p.translator(c.Writer, publicModel, false)
+	// 原生直通时 att.Body 已经是上游原生 Responses JSON，绝不能再过 ResponsesTranslator
+	// （它认的是 Chat choices 结构，会把原生 output 解析丢光、产出空 output 数组）。
+	var tr convert.Translator
+	if res.Passthrough {
+		tr = convert.NewPassthrough(c.Writer)
+	} else {
+		tr = p.translator(c.Writer, publicModel, false)
+	}
 	if _, err := tr.Write(att.Body); err != nil {
 		slog.Default().Warn("响应改写失败", "trace_id", traceID, "err", err)
 	}
@@ -448,6 +486,20 @@ func (s *Server) relayRequest(c *gin.Context, p *inboundProfile, pathModel strin
 			CreatedAt: time.Now(),
 		})
 	}
+}
+
+// writeUpstreamHTTPError 回写上游 HTTP 错误。
+// Responses 入站且最终应答来自 Responses 协议上游时，上游错误体本身就是标准 Responses
+// 错误结构（带 context_length_exceeded / insufficient_quota 等精确 error.code），原样透传，
+// 避免被通用 ResponsesError 重写成笼统的 code 而让客户端 SDK 的自动压缩/重试失效。
+func writeUpstreamHTTPError(c *gin.Context, p *inboundProfile, res *relay.RelayResult, status int, body []byte, upMsg string) {
+	if p == profileOpenAIResponses && res != nil &&
+		res.Candidate.UpstreamProtocol() == model.ProtocolOpenAIResponses &&
+		len(bytes.TrimSpace(body)) > 0 {
+		c.Data(status, "application/json; charset=utf-8", body)
+		return
+	}
+	p.writeError(c, status, upMsg, "upstream_error")
 }
 
 // attemptUsage 取最后一次上游尝试回报的用量，供失败路径落账。
@@ -525,8 +577,13 @@ func (s *Server) streamToClient(c *gin.Context, p *inboundProfile, req *relay.Re
 	c.Status(att.StatusCode)
 	c.Writer.Flush()
 
-	// 协议不同时逐事件改写；相同时是零开销透传
-	tr := p.translator(c.Writer, req.PublicModel, true)
+	// 协议不同时逐事件改写；原生直通时原样透传上游 Responses 事件流
+	var tr convert.Translator
+	if res.Passthrough {
+		tr = convert.NewPassthrough(c.Writer)
+	} else {
+		tr = p.translator(c.Writer, req.PublicModel, true)
+	}
 
 	tee := relay.NewUsageTee(nil)
 	buf := make([]byte, 32*1024)
@@ -610,6 +667,12 @@ func (s *Server) streamToClient(c *gin.Context, p *inboundProfile, req *relay.Re
 		}
 	}
 
+	// 原生直通时上游流内的 response.failed / error 事件已原样发给客户端（不补发任何
+	// 自建事件），但必须把本次日志如实记成失败、且不写进缓存，不能把失败流标成 200 成功。
+	if res.Passthrough && streamErr == nil && tee.StreamError() != "" {
+		streamErr = errors.New(tee.StreamError())
+	}
+
 	// 上游中断时不能补发「正常结束」标记：客户端会把截断的回复当成完整回复，
 	// 用户看到的是「模型答到一半停了」而系统显示成功。
 	// 改为下发错误型终止事件，既结束等待又明确说明不完整。
@@ -643,8 +706,13 @@ func (s *Server) streamToClient(c *gin.Context, p *inboundProfile, req *relay.Re
 	tee.Flush()
 	usage, hasUsage := tee.Usage()
 	if !hasUsage {
-		// SSE 帧带 JSON 包装，按 1/4 折算正文字符数后再估算
-		usage = relay.EstimateUsage(len(req.Body), tee.Bytes()/4)
+		// SSE 帧带 JSON 包装，按 1/4 折算正文字符数后再估算。
+		// 原生直通时 req.Body 为 nil（未构造 Chat 通用语），输入长度回落取 InboundBody。
+		promptLen := len(req.Body)
+		if promptLen == 0 {
+			promptLen = len(req.InboundBody)
+		}
+		usage = relay.EstimateUsage(promptLen, tee.Bytes()/4)
 	}
 
 	// 截断记进日志：状态码按失败记，否则仪表盘上看不出这次请求有问题

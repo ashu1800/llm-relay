@@ -3,6 +3,7 @@ package api
 import (
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -43,9 +44,33 @@ type inboundProfile struct {
 }
 
 // 聊天请求不能借用同一模型下的专用向量凭据。
+// 该集合与 model.ValidAPIKeyUpstreamProtocol 的非空可选值同一口径（改时同步核对）。
 var chatChannelProtocols = []string{
 	model.ProtocolOpenAIChat, model.ProtocolOpenAIResponses, model.ProtocolAnthropic,
 	model.ProtocolGemini, model.ProtocolCustom,
+}
+
+// requiredProtocolsFor 计算本次请求的候选凭据出站协议过滤条件（SQL 层生效）。
+// 返回 false 表示密钥限定的上游协议与当前端点根本不兼容（例如限定 Anthropic 的
+// 密钥去调直通图像或向量端点），调用方应直接返回明确的 400，而不是把它发给上游碰运气。
+func requiredProtocolsFor(p *inboundProfile, key *model.APIKey) ([]string, bool) {
+	base := chatChannelProtocols
+	if p.Direct || p == profileEmbeddings {
+		base = directChannelProtocols
+	}
+	pin := ""
+	if key != nil {
+		pin = strings.TrimSpace(key.UpstreamProtocol)
+	}
+	if pin == "" {
+		return append([]string(nil), base...), true
+	}
+	for _, allowed := range base {
+		if allowed == pin {
+			return []string{pin}, true
+		}
+	}
+	return nil, false
 }
 
 // directChannelProtocols 是直通及向量端点允许的 OpenAI 兼容协议。

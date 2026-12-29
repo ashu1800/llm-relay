@@ -615,6 +615,12 @@ func (s *Server) importConfig(c *gin.Context) {
 		k := b.APIKeys[i].APIKey
 		k.KeyHash = strings.TrimSpace(b.APIKeys[i].KeyHash)
 		k.KeyEnc = b.APIKeys[i].KeyEnc
+		k.UpstreamProtocol = strings.TrimSpace(k.UpstreamProtocol)
+		if !model.ValidAPIKeyUpstreamProtocol(k.UpstreamProtocol) {
+			report.Warnings = append(report.Warnings,
+				"密钥 "+k.Name+" 的上游协议限定值 "+k.UpstreamProtocol+" 无效，已按不限制导入")
+			k.UpstreamProtocol = ""
+		}
 		if k.KeyHash == "" {
 			report.Warnings = append(report.Warnings,
 				"密钥 "+k.Name+" 缺少哈希无法恢复，需要重新签发")

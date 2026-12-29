@@ -40,12 +40,14 @@ make build-embed             # 先构建前端、拷贝到 backend/internal/web/
 请求链路（改转发逻辑先读这条）：
 
 ```
-入站协议 → 对话端点归一成 OpenAI Chat（通用语，api/protocols.go）；图像/音频直通端点保持原样
-  → 密钥鉴权 + 模型白名单 + 每模型渠道路由解析（api/middleware.go、api/admin.go 的 KeyRoutesOf）
-  → 全局并发闸门 → relay.Service.Relay（候选链 = 密钥指定的有序渠道 + 故障转移）
-  → convert.UpstreamRequest 按渠道 protocol 转上游格式（直通端点原样）→ 上游
-  → 对话响应经 Translator 转回入站协议（直通端点原样回传）→ 写回客户端
-  → finalizeLog（定价快照 + 报文留存 + 异步落库）
+入站协议 → 非 Responses 对话入站归一成 OpenAI Chat（通用语，api/protocols.go）；图像/音频直通端点保持原样；
+  Responses 入站惰性归一化（原生 Responses 候选直接吃 InboundBody 直通，非 Responses 候选才调用 BuildChatBody）
+  → 密钥鉴权 + 模型白名单 + 每模型渠道路由解析 + 调用密钥可选的 UpstreamProtocol 严格过滤（api/relay_handler.go、api/admin.go 的 KeyRoutesOf）
+  → 全局并发闸门 → relay.Service.Relay（候选链 = 密钥指定的有序渠道 + 符合 RequireProtocols 的凭据，跨凭据故障转移）
+  → convert.UpstreamRequest 按候选 UpstreamProtocol()（凭据 protocol 非空覆盖渠道 protocol）转上游格式；
+    入站与候选实际协议同为 openai-responses 时走原生直通（不转 Chat、不注入 stream_options）→ 上游
+  → 原生直通响应原样回传；其余对话响应经 Translator 转回入站协议 → 写回客户端
+  → finalizeLog（定价快照 + 上游凭据 ID/名称 + ProtocolPassthrough + 报文留存 + 异步落库）
 ```
 
 | 位置 | 职责 |

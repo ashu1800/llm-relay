@@ -30,3 +30,10 @@ func ValidChannelKeyProtocol(protocol string) bool {
 		return false
 	}
 }
+
+// ValidAPIKeyUpstreamProtocol 校验下游调用密钥的「限定上游协议」。
+// 空串 = 不限制；非空必须是能承接对话请求的出站协议（即排除 embeddings，
+// 与 api.chatChannelProtocols 同一集合 —— 改这里时同步核对 api/protocols.go）。
+func ValidAPIKeyUpstreamProtocol(protocol string) bool {
+	return ValidChannelKeyProtocol(protocol) && protocol != ProtocolEmbeddings
+}

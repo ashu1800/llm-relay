@@ -112,9 +112,9 @@ func (s *Service) Probe(ctx context.Context, cand Candidate, body []byte) (*Atte
 		if err != nil {
 			return nil, err
 		}
-		return s.fwd.Do(ctx, cand, "/v1/embeddings", embBody, http.Header{}, false, false)
+		return s.fwd.Do(ctx, cand, "/v1/embeddings", embBody, http.Header{}, false, false, false)
 	}
-	return s.fwd.Do(ctx, cand, "/v1/chat/completions", body, http.Header{}, false, false)
+	return s.fwd.Do(ctx, cand, "/v1/chat/completions", body, http.Header{}, false, false, false)
 }
 
 // embeddingsProbeBody 把 Chat 形状的探测报文转成 embeddings 原生态的
@@ -213,13 +213,21 @@ type RelayRequest struct {
 	// 落进日志行：命中的请求不打上游，token 与金额如实为 0 —— 这列是
 	// 「缓存给的 0」与「上游没计量的 0」的唯一区分标志。
 	CacheHit bool
-	// Body 是归一化后发给上游的载荷；InboundBody 是客户端原始报文，仅用于留存排障
+	// Body 是归一化后发给上游的载荷；InboundBody 是客户端原始报文。
+	// 对话请求在入口通常已归一化成 OpenAI Chat；仅 Responses 入站且允许原生直通的请求
+	// 可令 Body 初始为 nil，由 BuildChatBody 在首次需要落到非 Responses 候选时才惰性构造。
 	Body        []byte
 	InboundBody []byte
-	Headers     http.Header
-	APIKeyID    uint
-	APIKeyName  string
-	ClientIP    string
+	// BuildChatBody 惰性把 InboundBody（原生 Responses 报文）归一化为 OpenAI Chat。
+	// 为什么必须惰性：previous_response_id、web_search 等原生参数 Chat 无法表达，
+	// 若入口无条件先转 Chat，会让本可原生直通的 Responses 请求被提前 400 拒掉；
+	// 若轮到非 Responses 候选时才转、且转不了就返回 ErrRequestUnsupported（400），
+	// 既让 Responses 候选能吃满原生能力，又绝不静默丢上下文去兼容 Chat 上游。
+	BuildChatBody func() ([]byte, error)
+	Headers       http.Header
+	APIKeyID      uint
+	APIKeyName    string
+	ClientIP      string
 	// ClientID / ClientName / ClientUA 是发起这次调用的客户端身份
 	// （见 ExtractClient 的规则表）。在 handler 层采集、随日志落快照 ——
 	// 与 ClientIP 同一族：列表的「客户端」列显示它，空 = 没认出来
@@ -240,6 +248,9 @@ type RelayResult struct {
 	Retries   int
 	TraceID   string
 	StartedAt time.Time
+	// Passthrough 表示 res.Attempt 对应的那次尝试是否走了原生协议直通。
+	// 与 res.Attempt 成对维护，供 handler 决定直接回写原始报文还是过入站 Translator。
+	Passthrough bool
 	// Trail 记录每一次失败尝试，便于日志中还原故障转移链路。
 	Trail []AttemptTrail
 
@@ -269,8 +280,11 @@ type AttemptTrail struct {
 	ChannelName    string
 	ChannelKeyID   uint
 	ChannelKeyName string
-	StatusCode     int
-	Error          string
+	// UpstreamProtocol 是这一次失败尝试实际使用的出站协议。同渠道混配
+	// Responses / Chat 密钥时，没有这一列就分不清每一跳打的是什么协议。
+	UpstreamProtocol string
+	StatusCode       int
+	Error            string
 	// WaitBeforeMs 是「在这一次失败之后、换到下一个渠道之前」等待的毫秒数。
 	//
 	// 它让「上游以为在攻击他」这件事变得可见：链路里能直接读到
@@ -315,11 +329,46 @@ var ErrRequestUnsupported = convert.ErrUnsupportedContent
 // 完全看不出是密钥限制导致的，而这种失败往往出现在改完密钥配置之后，
 // 排查时最容易怀疑到别处去。
 func (req *RelayRequest) noChannelReason() string {
-	if len(req.AllowedChannels) > 0 {
-		return fmt.Sprintf("模型 %s 在密钥指定的 %d 条候选渠道内没有可用渠道（渠道可能已停用或被删除，请到「密钥信息」检查该模型的渠道路由）",
-			req.PublicModel, len(req.AllowedChannels))
+	protoNote := ""
+	if len(req.RequireProtocols) == 1 {
+		protoNote = fmt.Sprintf("（限定上游协议 %s）", req.RequireProtocols[0])
 	}
-	return "模型 " + req.PublicModel
+	if len(req.AllowedChannels) > 0 {
+		return fmt.Sprintf("模型 %s 在密钥指定的 %d 条候选渠道内%s没有可用渠道（凭据可能协议不匹配、已停用、模型范围未覆盖或正在冷却，请到「密钥信息」检查该模型的渠道路由与上游协议限定）",
+			req.PublicModel, len(req.AllowedChannels), protoNote)
+	}
+	return fmt.Sprintf("模型 %s %s", req.PublicModel, protoNote) + "当前没有可用渠道"
+}
+
+// useNativeResponsesPassthrough 判定某条候选是否能直接承接 Responses 原始报文：
+// 入站是 /v1/responses、未走图像/音频直通、且这把凭据的实际出站协议也是 openai-responses。
+// 逐候选判定而不是只看入站：未限定协议的调用密钥允许 Responses 凭据失败后切到
+// Chat 凭据（此时该跳退回 req.Body 的通用语 Chat 报文），两种候选可在同一候选链里共存。
+func useNativeResponsesPassthrough(req *RelayRequest, cand Candidate) bool {
+	return req != nil && !req.Direct &&
+		req.InboundProto == model.ProtocolOpenAIResponses &&
+		convert.IsChatUpstreamPath(req.UpstreamPath) &&
+		cand.UpstreamProtocol() == model.ProtocolOpenAIResponses
+}
+
+// isProtocolPassthrough 判定响应是否真的按上游原始字节直通给客户端（不经格式转换器）。
+// 两类：
+//  1. Responses 入站 + Responses 上游（nativePT）：完整走原生直通；
+//  2. OpenAI Chat 入站 + openai-chat / custom 上游：上游就是 Chat 形状，
+//     convert.UpstreamResponseBody / UpstreamStream 对它们本来就不改写，
+//     入站侧 p.translator 也是 NewPassthrough —— 这是货真价实的协议直通。
+//
+// 其余（尤其 Responses 入站但上游是 Chat/Anthropic 等）都要过入站 Translator，不能标直通。
+func isProtocolPassthrough(req *RelayRequest, cand Candidate, nativePT bool) bool {
+	if req == nil || req.Direct || !convert.IsChatUpstreamPath(req.UpstreamPath) {
+		return false
+	}
+	if nativePT {
+		return true
+	}
+	up := cand.UpstreamProtocol()
+	return req.InboundProto == model.ProtocolOpenAIChat &&
+		(up == model.ProtocolOpenAIChat || up == model.ProtocolCustom)
 }
 
 // availableModelsHint 在「没有可用渠道」时补一句「这个范围里现在能调什么」。
@@ -349,6 +398,16 @@ func (s *Service) availableModelsHint(ctx context.Context, req *RelayRequest) st
 		return ""
 	}
 	coolingTotal, _ := s.coolingCount(req)
+	if len(names) == 0 && len(req.RequireProtocols) > 0 {
+		// 白名单里明明配了这个模型，只是没有匹配协议（或全部在冷却）的凭据：
+		// 不能说成「没有配置模型白名单」，那会把人往错误方向带。
+		hint := fmt.Sprintf("；当前范围内没有出站协议符合 %s 的启用凭据可服务该模型（请检查上游密钥的协议、启用状态与模型范围）",
+			strings.Join(req.RequireProtocols, "/"))
+		if coolingTotal > 0 {
+			hint += "。注意：此刻有 " + strconv.Itoa(coolingTotal) + " 条匹配的渠道正在冷却中（退避到期后自动恢复）"
+		}
+		return hint
+	}
 	return modelsHintText(names, 0, coolingTotal, 0)
 }
 
@@ -529,6 +588,7 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 	// 客户端看到的应该是 401，那才是值得排查的方向。
 	var lastAttempt *Attempt
 	var lastCand Candidate
+	var lastPassthrough bool
 	// succeededChannel 记录本次请求最终成功承接的渠道：失败记账在 defer 的
 	// 后台 goroutine 里执行，必须知道「这个渠道后来接管成功了」，否则同渠道
 	// 先失败的凭据会把已恢复健康的渠道重新标成 degraded。
@@ -640,7 +700,38 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 				"channel_id", cand.Channel.ID, "channel", cand.Channel.Name)
 		}
 
-		attempt, err := s.fwd.Do(ctx, cand, req.UpstreamPath, req.Body, req.Headers, s.opts.InjectStreamUsage, req.Direct)
+		nativePT := useNativeResponsesPassthrough(req, cand)
+		passthrough := isProtocolPassthrough(req, cand, nativePT)
+		callBody := req.Body
+		if nativePT {
+			callBody = req.InboundBody
+		} else if len(callBody) == 0 && req.BuildChatBody != nil {
+			built, berr := req.BuildChatBody()
+			if berr != nil {
+				if acquired {
+					s.state.Release(cand.Channel.ID)
+				}
+				// 与转换器直接报 ErrUnsupportedContent 一致：不记渠道失败、不换渠道
+				// 白耗配额（换到下一个非 Responses 候选同样转不了），如实回客户端 400。
+				if !errors.Is(berr, ErrRequestUnsupported) {
+					berr = fmt.Errorf("%w: %v", ErrRequestUnsupported, berr)
+				}
+				res.Trail = append(res.Trail, AttemptTrail{
+					ChannelID: cand.Channel.ID, ChannelName: cand.Channel.Name,
+					ChannelKeyID: cand.ChannelKeyID, ChannelKeyName: cand.ChannelKeyName,
+					UpstreamProtocol: cand.UpstreamProtocol(),
+					Error:            berr.Error(),
+				})
+				return res, berr
+			}
+			// 缓存在 req.Body：同一请求若还要试其它非 Responses 候选，不必重复解析
+			req.Body = built
+			callBody = built
+		}
+		attempt, err := s.fwd.Do(ctx, cand, req.UpstreamPath, callBody, req.Headers, s.opts.InjectStreamUsage, req.Direct, nativePT)
+		if attempt != nil {
+			attempt.Passthrough = passthrough
+		}
 		if err != nil {
 			// 这一次没成，名额当场归还，让其它请求能用
 			if acquired {
@@ -657,7 +748,8 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 				res.Trail = append(res.Trail, AttemptTrail{
 					ChannelID: cand.Channel.ID, ChannelName: cand.Channel.Name,
 					ChannelKeyID: cand.ChannelKeyID, ChannelKeyName: cand.ChannelKeyName,
-					Error: "客户端已断开: " + err.Error(),
+					UpstreamProtocol: cand.UpstreamProtocol(),
+					Error:            "客户端已断开: " + err.Error(),
 				})
 				return res, ctx.Err()
 			}
@@ -668,15 +760,17 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 				res.Trail = append(res.Trail, AttemptTrail{
 					ChannelID: cand.Channel.ID, ChannelName: cand.Channel.Name,
 					ChannelKeyID: cand.ChannelKeyID, ChannelKeyName: cand.ChannelKeyName,
-					Error: err.Error(),
+					UpstreamProtocol: cand.UpstreamProtocol(),
+					Error:            err.Error(),
 				})
 				return res, err
 			}
 			res.Trail = append(res.Trail, AttemptTrail{
 				ChannelID: cand.Channel.ID, ChannelName: cand.Channel.Name,
 				ChannelKeyID: cand.ChannelKeyID, ChannelKeyName: cand.ChannelKeyName,
-				Error: err.Error(),
-				Usage: attemptUsagePtr(attempt),
+				UpstreamProtocol: cand.UpstreamProtocol(),
+				Error:            err.Error(),
+				Usage:            attemptUsagePtr(attempt),
 			})
 			lastErr = err
 			failures = append(failures, failRecord{
@@ -701,10 +795,12 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 				res.Trail = append(res.Trail, AttemptTrail{
 					ChannelID: cand.Channel.ID, ChannelName: cand.Channel.Name,
 					ChannelKeyID: cand.ChannelKeyID, ChannelKeyName: cand.ChannelKeyName,
-					StatusCode: attempt.StatusCode, Error: summarizeErrorBody(attempt.Body),
+					UpstreamProtocol: cand.UpstreamProtocol(),
+					StatusCode:       attempt.StatusCode, Error: summarizeErrorBody(attempt.Body),
 				})
 				res.Attempt = attempt
 				res.Candidate = cand
+				res.Passthrough = attempt.Passthrough
 				return res, nil
 			}
 			s.applyCooldownForKey(cand.Channel.ID, cand.ChannelKeyID, attempt)
@@ -712,7 +808,8 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 			res.Trail = append(res.Trail, AttemptTrail{
 				ChannelID: cand.Channel.ID, ChannelName: cand.Channel.Name,
 				ChannelKeyID: cand.ChannelKeyID, ChannelKeyName: cand.ChannelKeyName,
-				StatusCode: attempt.StatusCode, Error: msg,
+				UpstreamProtocol: cand.UpstreamProtocol(),
+				StatusCode:       attempt.StatusCode, Error: msg,
 				Usage: attemptUsagePtr(attempt),
 			})
 			lastErr = fmt.Errorf("上游返回 %d: %s", attempt.StatusCode, msg)
@@ -726,6 +823,7 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 				_ = attempt.Stream.Close()
 			}
 			lastAttempt, lastCand = attempt, cand
+			lastPassthrough = attempt.Passthrough
 			prevHop = hopOf(cand, attempt)
 			continue
 		}
@@ -746,6 +844,7 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 		}
 		res.Attempt = attempt
 		res.Candidate = cand
+		res.Passthrough = attempt.Passthrough
 		res.Retries = attemptNo
 		if acquired {
 			channelID := cand.Channel.ID
@@ -763,6 +862,7 @@ func (s *Service) Relay(ctx context.Context, req *RelayRequest) (*RelayResult, e
 	if lastAttempt != nil {
 		res.Attempt = lastAttempt
 		res.Candidate = lastCand
+		res.Passthrough = lastPassthrough
 	}
 	// 失败链也带上转移规模（仅成功路径设过）：候选链全灭的请求无论
 	// 实际撞了几个渠道，日志里的 RetryCount 原先都是 0 —— 故障发生时

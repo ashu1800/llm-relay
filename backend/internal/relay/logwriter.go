@@ -286,12 +286,13 @@ func trailToJSONMap(trail []AttemptTrail) model.JSONMap {
 	steps := make([]map[string]any, 0, len(trail))
 	for _, t := range trail {
 		step := map[string]any{
-			"channel_id":       t.ChannelID,
-			"channel_name":     t.ChannelName,
-			"channel_key_id":   t.ChannelKeyID,
-			"channel_key_name": t.ChannelKeyName,
-			"status_code":      t.StatusCode,
-			"error":            t.Error,
+			"channel_id":        t.ChannelID,
+			"channel_name":      t.ChannelName,
+			"channel_key_id":    t.ChannelKeyID,
+			"channel_key_name":  t.ChannelKeyName,
+			"upstream_protocol": t.UpstreamProtocol,
+			"status_code":       t.StatusCode,
+			"error":             t.Error,
 		}
 		// 只在真的等过时才写：0 是绝大多数情况（换到了不同上游），
 		// 省略能让详情 JSON 保持精简
@@ -451,10 +452,15 @@ func BuildLog(req *RelayRequest, res *RelayResult, usage Usage, status int, errM
 		if len(res.Trail) > 0 {
 			entry.RetryTrail = trailToJSONMap(res.Trail)
 		}
+		if res.Candidate.ChannelKeyID != 0 {
+			entry.ChannelKeyID = res.Candidate.ChannelKeyID
+			entry.ChannelKeyName = res.Candidate.ChannelKeyName
+		}
 		if res.Attempt != nil {
 			entry.UpstreamProto = res.Candidate.UpstreamProtocol()
 			entry.ModelUpstream = res.Candidate.Binding.UpstreamName
 			entry.UpstreamMs = res.Attempt.HeaderMs
+			entry.ProtocolPassthrough = res.Passthrough
 			// 兜底标记只在真的发出去过（Attempt 非空）时才为真：
 			// Attempt 为空说明连候选都没走到，那条路径上的 Fallback 无意义，
 			// 标成兜底反而会让人以为「兜底生效了但失败了」。

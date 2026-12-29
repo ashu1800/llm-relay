@@ -26,6 +26,10 @@ type Attempt struct {
 	HasUsage   bool
 	HeaderMs   int
 	StartedAt  time.Time
+	// Passthrough 为 true 表示本次请求与响应都绕过了协议格式转换，上游原生报文
+	// （Responses JSON / Responses SSE）原样交给下游。日志与缓存据此区分，
+	// 不能靠「入站协议名 == 出站协议名」猜（两者相等也可能走了通用语往返转换）。
+	Passthrough bool
 }
 
 // ProxyResolver 按 id 取出站代理配置。
@@ -157,11 +161,13 @@ func (f *Forwarder) clientFor(proxyID uint) (*http.Client, proxy.Config, error) 
 }
 
 // Do 向上游发起一次请求。
-// inboundBody 是客户端原始请求体；injectUsage 为真且为流式时补上 usage 回传开关。
-// direct 为真表示直通请求（图像/音频端点，2026-11 P2）：跳过出站协议转换
-// 与响应协议转换，报文与路径原样使用 —— 这类端点没有「归一化成 OpenAI Chat」
-// 的中间语，Anthropic/Gemini 形状的转换对它们毫无意义（能受理它们的渠道
-// 在路由层就已被 RequireProtocols 限定为 OpenAI 兼容协议）。
+// inboundBody 是客户端原始请求体（nativePassthrough 为 true 时必须是未归一化的原始报文）；
+// injectUsage 为真且为流式时补上 usage 回传开关（nativePassthrough 下忽略，绝不注入
+// Chat 专用的 stream_options.include_usage —— Responses 不接受该字段，原生流式自带 usage）。
+// direct 为真表示直通端点（图像/音频）：跳过出站协议转换与响应协议转换。
+// nativePassthrough 为真表示 Responses→Responses 原生直通：只把顶层 model 改成
+// 上游映射名（json.RawMessage 浅改写，其余字段字节级保留），路径固定 /v1/responses，
+// 响应正文与 SSE 原样回传（保留 input 事件、encrypted_content、store、tools、reasoning 等）。
 func (f *Forwarder) Do(
 	ctx context.Context,
 	cand Candidate,
@@ -170,8 +176,10 @@ func (f *Forwarder) Do(
 	inboundHeaders http.Header,
 	injectUsage bool,
 	direct bool,
+	nativePassthrough bool,
 ) (*Attempt, error) {
-	att := &Attempt{StartedAt: time.Now()}
+	nativePT := nativePassthrough && !direct && cand.UpstreamProtocol() == model.ProtocolOpenAIResponses
+	att := &Attempt{StartedAt: time.Now(), Passthrough: nativePT}
 
 	// 非流式请求给整次调用一个总时长上限：headerTimeout 只覆盖到响应头，
 	// 之后正文挂起的话请求会被无限拖住（客户端不断开就一直挂着）。
@@ -188,7 +196,13 @@ func (f *Forwarder) Do(
 	path := upstreamPath
 	var body []byte
 	var err error
-	if direct && IsMultipartContentType(inboundHeaders.Get("Content-Type")) {
+	if nativePT {
+		path = "/v1/responses"
+		body, err = RewriteModel(inboundBody, cand.Binding.UpstreamName, false)
+		if err != nil {
+			return nil, fmt.Errorf("改写直通请求模型名失败: %w", err)
+		}
+	} else if direct && IsMultipartContentType(inboundHeaders.Get("Content-Type")) {
 		// multipart（语音转写）：JSON 浅解析对它无能为力。模型名映射只在
 		// 「对外名 ≠ 上游名」时重编码报文（重编码要把整份文件复制一遍），
 		// 同名直通零成本；重编码后的 boundary 变了，Content-Type 必须同步替换
@@ -317,7 +331,7 @@ func (f *Forwarder) Do(
 	// 路径才按凭据实际出站协议改写。直通端点（direct）不转换；embeddings 等
 	// 非对话端点也不转换 —— 它们没有 Anthropic/Gemini 对应物，把 OpenAI 形状
 	// 的响应按 Anthropic 解会变成残缺的 chat.completion（data 整段丢掉）。
-	translateResponse := !direct && convert.IsChatUpstreamPath(upstreamPath)
+	translateResponse := !direct && !nativePT && convert.IsChatUpstreamPath(upstreamPath)
 
 	// 依据响应内容类型判定是否流式，而不是只看请求参数
 	if isEventStream(resp.Header.Get("Content-Type")) {

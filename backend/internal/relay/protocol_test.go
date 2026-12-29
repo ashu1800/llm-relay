@@ -89,7 +89,7 @@ func TestForwarderUsesKeyProtocolForChat(t *testing.T) {
 		Binding:            model.ChannelModel{PublicName: "m", UpstreamName: "up-m"},
 		APIKeyPlain:        "sk-override",
 	}
-	att, err := fwd.Do(context.Background(), cand, "/v1/chat/completions", body, http.Header{}, false, false)
+	att, err := fwd.Do(context.Background(), cand, "/v1/chat/completions", body, http.Header{}, false, false, false)
 	if err != nil {
 		t.Fatalf("覆盖成 openai-chat 的凭据转发失败: %v", err)
 	}
@@ -117,7 +117,7 @@ func TestForwarderUsesKeyProtocolForChat(t *testing.T) {
 		Binding:            model.ChannelModel{PublicName: "m", UpstreamName: "up-m"},
 		APIKeyPlain:        "sk-ant",
 	}
-	att2, err := fwd.Do(context.Background(), cand2, "/v1/chat/completions", body, http.Header{}, false, false)
+	att2, err := fwd.Do(context.Background(), cand2, "/v1/chat/completions", body, http.Header{}, false, false, false)
 	if err != nil {
 		t.Fatalf("覆盖成 anthropic-messages 的凭据转发失败: %v", err)
 	}
@@ -170,7 +170,7 @@ func TestForwarderEmbeddingsSkipsProtocolConversion(t *testing.T) {
 		Binding:            model.ChannelModel{PublicName: "m", UpstreamName: "up-m"},
 		APIKeyPlain:        "sk-emb",
 	}
-	att, err := fwd.Do(context.Background(), cand, "/v1/embeddings", body, http.Header{}, false, false)
+	att, err := fwd.Do(context.Background(), cand, "/v1/embeddings", body, http.Header{}, false, false, false)
 	if err != nil {
 		t.Fatalf("embeddings 转发失败: %v", err)
 	}

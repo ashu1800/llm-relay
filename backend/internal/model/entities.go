@@ -199,6 +199,12 @@ type APIKey struct {
 	// 不带 gorm default（规则 11 的坑）；列由 migrateLegacySchema 补齐
 	//（DEFAULT false = 默认不缓存，保留）。
 	CacheEnabled bool `gorm:"not null" json:"cache_enabled"`
+	// UpstreamProtocol 限定这把下游调用密钥只能路由到哪类出站协议的上游凭据。
+	// 空串 = 不限制（保持跨协议转换与跨协议故障转移能力）；非空时按凭据实际出站
+	// 协议（凭据 protocol 非空优先，否则取渠道 protocol）在路由 SQL 层过滤，
+	// 首跳、故障重试、冷却接管与 /v1/models 全部只命中该协议，绝不跨协议降级。
+	// 可选值见 ValidAPIKeyUpstreamProtocol。
+	UpstreamProtocol string `gorm:"size:32;not null;default:''" json:"upstream_protocol"`
 	// ModelRoutes 是每个模型的候选渠道优先级：{"模型名": [渠道ID按优先级升序]}。
 	//
 	// 分组已移除（2026-10-26 破坏性重构）：转发时在「白名单含该模型的启用渠道」
@@ -222,16 +228,26 @@ type APIKey struct {
 
 // RequestLog 单次调用明细。金额只做成本感知，不参与任何扣减。
 type RequestLog struct {
-	ID             uint   `gorm:"primaryKey" json:"id"`
-	TraceID        string `gorm:"size:64;index" json:"trace_id"`
-	APIKeyID       uint   `gorm:"index" json:"api_key_id"`
-	APIKeyName     string `gorm:"size:64" json:"api_key_name"`
-	ChannelID      uint   `gorm:"index" json:"channel_id"`
-	ChannelName    string `gorm:"size:128" json:"channel_name"`
+	ID          uint   `gorm:"primaryKey" json:"id"`
+	TraceID     string `gorm:"size:64;index" json:"trace_id"`
+	APIKeyID    uint   `gorm:"index" json:"api_key_id"`
+	APIKeyName  string `gorm:"size:64" json:"api_key_name"`
+	ChannelID   uint   `gorm:"index" json:"channel_id"`
+	ChannelName string `gorm:"size:128" json:"channel_name"`
+	// ChannelKeyID / ChannelKeyName 是最终承接本次应答（或最后一次有应答失败）
+	// 的上游凭据快照。只记渠道 ID 的话，同渠道多把密钥、尤其不同协议的密钥
+	// 之间切换时，日志看不出到底用的是哪一把（以前只把失败尝试的密钥写进 RetryTrail）。
+	ChannelKeyID   uint   `gorm:"not null" json:"channel_key_id"`
+	ChannelKeyName string `gorm:"size:64;not null" json:"channel_key_name"`
 	InboundProto   string `gorm:"size:32" json:"inbound_protocol"`
 	UpstreamProto  string `gorm:"size:32" json:"upstream_protocol"`
-	ModelRequested string `gorm:"size:128;index" json:"model_requested"`
-	ModelUpstream  string `gorm:"size:128" json:"model_upstream"`
+	// ProtocolPassthrough 记录本次应答是否真的绕过了协议转换、按上游原生报文直通。
+	// 不能靠 inbound_protocol == upstream_protocol 判断：Responses→Responses 在
+	// 引入原生直通前也会先转 Chat 再转回 Responses，协议名相等但内容经过往返有损转换。
+	// 不加 gorm default（规则 11）；列由 migrateLegacySchema 以 DEFAULT false 补齐。
+	ProtocolPassthrough bool   `gorm:"not null" json:"protocol_passthrough"`
+	ModelRequested      string `gorm:"size:128;index" json:"model_requested"`
+	ModelUpstream       string `gorm:"size:128" json:"model_upstream"`
 	// FallbackMapped 表示这次调用是被渠道的「默认模型映射」接下的：
 	// ModelRequested 是客户端请求的名字（没命中任何白名单），
 	// ModelUpstream 才是真正发给上游的默认模型名。

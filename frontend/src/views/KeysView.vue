@@ -16,6 +16,7 @@ import {
   ArrowLeftOutlined,
   ArrowRightOutlined,
   CloseOutlined,
+  InfoCircleOutlined,
   EyeOutlined,
   EyeInvisibleOutlined,
   VerticalAlignTopOutlined,
@@ -42,6 +43,8 @@ import { AutoComplete } from 'ant-design-vue'
 import type { FormInstance, Rule } from 'ant-design-vue/es/form'
 
 import type { APIKey, Channel } from '@/api/types'
+import { API_KEY_UPSTREAM_PROTOCOLS, protocolLabel } from '@/api/types'
+import { upstreamPinHint, upstreamPinShortLabel } from '@/components/protocolFlow'
 
 const loading = ref(false)
 const rows = ref<APIKey[]>([])
@@ -60,7 +63,7 @@ const {
     const routeNames = Object.values(k.model_channels || {})
       .map((ids) => ids.map((id) => channelLabelOf(id)).join(' '))
       .join(' ')
-    return [k.name, k.key_prefix, (k.allowed_models || []).join(' '), routeNames].join(' ')
+    return [k.name, k.key_prefix, (k.allowed_models || []).join(' '), routeNames, protocolLabel(k.upstream_protocol)].join(' ')
   }
 })
 
@@ -123,7 +126,9 @@ const form = reactive({
   allowed_models: [] as string[],
   // 每模型的候选渠道（有序）。条目顺序跟随 allowed_models，
   // 由下面的 watch 同步，不单独维护
-  model_entries: [] as ModelRouteEntry[]
+  model_entries: [] as ModelRouteEntry[],
+  // 空串 = 不限制上游协议（允许跨协议转换与故障转移）；非空 = 只允许该出站协议
+  upstream_protocol: ''
 })
 
 // ---- 渠道候选数据（模型与渠道选项的唯一来源）----
@@ -488,6 +493,7 @@ function blankForm() {
   form.rate_limit_rpm = 0
   form.allowed_models = []
   form.model_entries = []
+  form.upstream_protocol = ''
 }
 
 // 防误关：遮罩不再能关掉弹窗，有改动时按 X / Esc 要先确认（见 composable 顶部）
@@ -517,6 +523,7 @@ function openEdit(row: APIKey) {
   form.name = row.name
   showRouteErrors.value = false
   form.rate_limit_rpm = row.rate_limit_rpm
+  form.upstream_protocol = row.upstream_protocol || ''
   customRpm.value = !RPM_PRESETS.some(p => p.value === row.rate_limit_rpm)
   form.allowed_models = [...(row.allowed_models || [])]
   // 路由条目按 allowed_models 的顺序重建（channels 是数字 ID 的有序数组）。
@@ -689,6 +696,7 @@ async function save() {
     const body = {
       name: form.name.trim(),
       rate_limit_rpm: form.rate_limit_rpm,
+      upstream_protocol: form.upstream_protocol,
       allowed_models: [...form.allowed_models],
       model_channels: Object.fromEntries(
         form.model_entries.map((e) => [e.model, e.channels])
@@ -920,7 +928,15 @@ onUnmounted(() => {
             </template>
           </EmptyState>
         </template>
-        <a-table-column title="名称" data-index="name" :width="150" />
+        <a-table-column title="名称" data-index="name" :width="150">
+          <template #default="{ record }">
+            <div>{{ record.name }}</div>
+            <div v-if="record.upstream_protocol" class="upstream-pin-tag"
+              :title="'限定上游协议：' + protocolLabel(record.upstream_protocol) + '（首跳、重试与冷却接管均不跨协议降级）'">
+              仅 {{ upstreamPinShortLabel(record.upstream_protocol) }}
+            </div>
+          </template>
+        </a-table-column>
         <a-table-column title="密钥" :width="170">
           <template #default="{ record }">
             <!-- 胶囊 + 悬停看全量 + 点击复制：三个动作都指向同一件事
@@ -1114,6 +1130,20 @@ onUnmounted(() => {
             :disabled="!channelsReady" placeholder="搜索并选择模型，可多选" aria-label="可调用模型"
                         :options="availableModelOptions.map(value => ({ value, label: value }))"
             :not-found-content="availableModelOptions.length ? '没有匹配的模型' : modelOptions.length ? '所有可用模型已添加' : '请先在渠道管理中启用模型和上游密钥'" />
+        </a-form-item>
+        <a-form-item label="限定上游协议" name="upstream_protocol" class="upstream-pin-item">
+          <template #label>
+            限定上游协议
+            <a-tooltip title="按上游凭据的实际出站协议过滤（凭据留空协议时取渠道默认协议）。开启后不会在请求失败或凭据冷却时切换到其它协议的密钥。">
+              <InfoCircleOutlined />
+            </a-tooltip>
+          </template>
+          <a-select v-model:value="form.upstream_protocol" :options="API_KEY_UPSTREAM_PROTOCOLS" aria-label="限定上游协议" />
+          <div class="upstream-pin-hint" :class="{ 'is-pinned': !!form.upstream_protocol }">
+            {{ form.upstream_protocol
+              ? upstreamPinHint(form.upstream_protocol)
+              : '默认不限制：上游可跨协议转换与故障转移。若希望 /v1/responses 只走 OpenAI Responses 上游并原生直通、绝不退化成 Chat Completions，请选择「OpenAI Responses」。' }}
+          </div>
         </a-form-item>
         <div v-if="channelsLoading" class="channel-load" role="status"><a-spin size="small" />正在加载渠道…</div>
         <div v-else-if="!channelsReady" class="channel-load" role="alert">
@@ -1337,6 +1367,23 @@ onUnmounted(() => {
 .manage-panel { padding: 0; overflow: hidden; }
 .manage-toolbar { display: flex; align-items: center; gap: var(--gap); padding: var(--gap); min-height: 64px; }
 .field-hint { margin-top: 4px; font-size: var(--font-size-sm); color: var(--color-text-secondary); }
+.upstream-pin-tag {
+  display: inline-block;
+  margin-top: 2px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: var(--font-size-xs);
+  color: var(--text-blue);
+  background: color-mix(in oklab, var(--color-primary) 8%, transparent);
+  border: 1px solid var(--color-border);
+}
+.upstream-pin-hint {
+  margin-top: 6px;
+  font-size: var(--font-size-xs);
+  line-height: 1.6;
+  color: var(--text-gray);
+}
+.upstream-pin-hint.is-pinned { color: var(--text-amber); }
 .toolbar-left { display: flex; gap: var(--gap); }
 .toolbar-spacer { flex: 1; }
 /* 批量处理进度：见渠道页同名前缀的说明（它是一个过程状态，不该抢注意力） */

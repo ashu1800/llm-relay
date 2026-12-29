@@ -129,6 +129,8 @@ export interface RetryTrailStep {
   /** 旧日志没有上游凭据标识。 */
   channel_key_id?: number
   channel_key_name?: string
+  /** 旧日志没有该次失败尝试的出站协议。 */
+  upstream_protocol?: string
   channel_id: number
   channel_name: string
   status_code: number
@@ -183,6 +185,18 @@ export const PROTOCOLS: { value: string; label: string }[] = [
   { value: ProtocolGemini, label: 'Gemini generateContent' },
   { value: ProtocolEmbeddings, label: 'OpenAI Embeddings' },
   { value: ProtocolCustom, label: '自定义（可配置适配器）' }
+]
+
+/** 协议名 → 中文/英文可读标签；空串返回空串。 */
+export function protocolLabel(value?: string | null): string {
+  if (!value) return ''
+  return PROTOCOLS.find((p) => p.value === value)?.label ?? value
+}
+
+/** 下游调用密钥「限定上游协议」的可选值（不含 embeddings 专用凭据协议）。 */
+export const API_KEY_UPSTREAM_PROTOCOLS: { value: string; label: string }[] = [
+  { value: '', label: '不限制（允许跨协议转换与故障转移）' },
+  ...PROTOCOLS.filter((p) => p.value !== ProtocolEmbeddings)
 ]
 
 // 路由策略已随分组一起移除（2026-10-26）：转发只按密钥里

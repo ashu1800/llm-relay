@@ -65,6 +65,7 @@ import { autoHiddenColumns, visibleColumnKeys } from '@/components/logColumnAuto
 // 埋在 onLive 回调里测不到，而判错的表现是静默的 —— 见 logLive.ts 顶部
 import { decideLiveInsert, pendingLogText } from '@/components/logLive'
 import { logColumns, logDensity } from '@/components/logColumnVisibility'
+import { protocolFlowView } from '@/components/protocolFlow'
 import type { Channel, Paged, RequestLog } from '@/api/types'
 
 const props = defineProps<{
@@ -115,6 +116,7 @@ const rows = ref<RequestLog[]>([])
 const total = ref(0)
 const detailOpen = ref(false)
 const current = ref<RequestLog | null>(null)
+const currentProtocolFlow = computed(() => protocolFlowView(current.value || {}))
 
 // ---- 列宽随内容自适应 ----
 //
@@ -2137,7 +2139,7 @@ onMounted(() => {
                    inline 盒不会被列宽压扁，rect 恒等于文字真实宽度 ——
                    量外层 .chan-name（flex 子项，min-width: 0）量到的是
                    被压缩后的可用宽，长名字永远撑不开列。 -->
-              <span class="chan-name" :title="record.channel_name">
+              <span class="chan-name" :title="record.channel_key_name ? record.channel_name + ' · 上游密钥：' + record.channel_key_name : record.channel_name">
                 <span class="chan-text">{{ record.channel_name }}</span>
               </span>
             </span>
@@ -2421,16 +2423,13 @@ onMounted(() => {
           <span class="think-pill" :style="{ '--pill-color': 'var(--text-green)' }">缓存命中</span>
           <span style="margin-left: 6px; color: var(--color-text-secondary)">未打上游，token 与金额为 0 是缓存给的</span>
         </a-descriptions-item>
-        <a-descriptions-item label="协议转译流">
+        <a-descriptions-item label="协议链路">
           <div class="proto-flow">
-            <span class="proto-badge in">{{ current.inbound_protocol || 'openai-chat' }}</span>
+            <span class="proto-badge in">{{ currentProtocolFlow.inbound }}</span>
             <span class="proto-arrow">➔</span>
-            <span class="proto-badge up">{{ current.upstream_protocol || current.inbound_protocol || 'openai-chat' }}</span>
-            <span v-if="current.inbound_protocol !== current.upstream_protocol && current.upstream_protocol" class="proto-tag is-trans">
-              协议转译
-            </span>
-            <span v-else class="proto-tag is-direct">
-              原协议直通
+            <span class="proto-badge up">{{ currentProtocolFlow.upstream }}</span>
+            <span class="proto-tag" :class="currentProtocolFlow.tone" :title="currentProtocolFlow.title">
+              {{ currentProtocolFlow.label }}
             </span>
           </div>
         </a-descriptions-item>
@@ -2453,6 +2452,7 @@ onMounted(() => {
               <span class="trail-idx">{{ i + 1 }}</span>
               <span class="trail-ch">{{ s.channel_name || '#' + s.channel_id }}</span>
               <span v-if="s.channel_key_id" :title="'上游密钥 #' + s.channel_key_id">{{ s.channel_key_name || '密钥 #' + s.channel_key_id }}</span>
+              <span v-if="s.upstream_protocol" class="trail-proto" title="该次失败尝试的上游出站协议">{{ s.upstream_protocol }}</span>
               <span v-if="s.status_code" class="trail-code">{{ s.status_code }}</span>
               <span class="trail-err" :title="s.error">{{ s.error }}</span>
               <span v-if="s.usage && s.usage.total_tokens" class="trail-tokens">
@@ -2533,6 +2533,11 @@ onMounted(() => {
             <CheckOutlined v-if="copiedWhat === 'field:channel'" class="trace-copy-ok" />
             <CopyOutlined v-else />
           </a-button>
+        </a-descriptions-item>
+        <a-descriptions-item v-if="current.channel_key_id || current.channel_key_name" label="上游密钥">
+          <span :title="'上游凭据 ID：' + current.channel_key_id">
+            {{ current.channel_key_name || ('密钥 #' + current.channel_key_id) }}
+          </span>
         </a-descriptions-item>
         <a-descriptions-item v-if="current.api_key_name" label="密钥">
           {{ current.api_key_name }}
@@ -3188,6 +3193,24 @@ onMounted(() => {
   background: color-mix(in oklab, var(--color-green) 12%, transparent);
   color: var(--text-green);
   border: 1px solid color-mix(in oklab, var(--color-green) 25%, transparent);
+}
+
+.proto-tag.is-relay {
+  background: color-mix(in oklab, var(--color-border) 40%, transparent);
+  color: var(--text-gray);
+  border: 1px solid var(--color-border);
+}
+
+.proto-tag.is-cache {
+  background: color-mix(in oklab, var(--color-border) 25%, transparent);
+  color: var(--text-blue);
+  border: 1px solid var(--color-border);
+}
+
+.trail-proto {
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-2xs);
+  color: var(--text-gray);
 }
 
 /* ---- 终端复现测试台（方案 6） ---- */

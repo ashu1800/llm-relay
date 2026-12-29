@@ -34,6 +34,7 @@ func TestBooleanFieldsHaveNoGormDefault(t *testing.T) {
 		// 日志上就再也分不清哪些请求其实没命中白名单
 		{model.RequestLog{}, "FallbackMapped"},
 		{model.RequestLog{}, "UsageEstimated"},
+		{model.RequestLog{}, "ProtocolPassthrough"},
 	}
 	for _, c := range cases {
 		field, ok := reflect.TypeOf(c.entity).FieldByName(c.field)
