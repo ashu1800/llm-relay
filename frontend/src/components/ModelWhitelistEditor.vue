@@ -18,12 +18,10 @@ export interface WhitelistRow extends Partial<ChannelRate> {
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { message } from '@/utils/feedback'
-import { PlusOutlined, DeleteOutlined, SnippetsOutlined, DollarOutlined, UndoOutlined, CloudDownloadOutlined } from '@ant-design/icons-vue'
+import { PlusOutlined, DeleteOutlined, DollarOutlined, UndoOutlined, CloudDownloadOutlined } from '@ant-design/icons-vue'
 import { modalWidth } from '@/utils/modalWidth'
-import { useDirtyClose } from '@/composables/useDirtyClose'
 import ChannelRateEditor, { emptyRate, hasRate, rateSummary } from './ChannelRateEditor.vue'
 import { api } from '@/api/client'
-import { PROTOCOLS } from '@/api/types'
 import { type ChannelKeyDraft, planModelDiscover } from './channelKeys'
 
 // 这是纯展示型编辑器：数据的保存方式由父组件决定 ——
@@ -44,8 +42,6 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ (e: 'update:items', v: WhitelistRow[]): void }>()
 
-const bulkOpen = ref(false)
-const bulkText = ref('')
 const fetchOpen = ref(false)
 const fetchLoading = ref(false)
 const upstreamModels = ref<string[]>([])
@@ -53,18 +49,50 @@ const selectedUpstreamModels = ref<string[]>([])
 const selectedKeyIndex = ref(0)
 const discoveredKeyNote = ref('')
 
+const existingUpstreamModels = computed(() => {
+  const names = new Set<string>()
+  for (const row of props.items || []) {
+    const name = String(row.public_name ?? '').trim()
+    if (name) names.add(name)
+  }
+  return names
+})
+const selectedUpstreamSet = computed(() => new Set(selectedUpstreamModels.value))
+const newUpstreamCount = computed(() => upstreamModels.value.filter((name) => !existingUpstreamModels.value.has(name)).length)
+
+function isUpstreamExisting(name: string): boolean {
+  return existingUpstreamModels.value.has(name)
+}
+
+function isUpstreamChecked(name: string): boolean {
+  return isUpstreamExisting(name) || selectedUpstreamSet.value.has(name)
+}
+
+function toggleFetchedModel(name: string, checked: boolean) {
+  if (isUpstreamExisting(name)) return
+  if (checked) {
+    selectedUpstreamModels.value = [...new Set([...selectedUpstreamModels.value, name])]
+  } else {
+    selectedUpstreamModels.value = selectedUpstreamModels.value.filter((item) => item !== name)
+  }
+}
+
+function selectAllNewModels() {
+  selectedUpstreamModels.value = upstreamModels.value.filter((name) => !existingUpstreamModels.value.has(name))
+}
+
+function clearSelectedModels() {
+  selectedUpstreamModels.value = []
+}
+
 const keyChoices = computed(() => (props.keys || []).map((k, i) => ({
   value: i,
   label: keyChoiceLabel(k, i)
 })))
 
+// 探测密钥下拉只显示密钥名称，不展示协议类型。
 function keyChoiceLabel(k: ChannelKeyDraft, index: number): string {
-  const name = (k.name || '').trim() || `密钥 ${index + 1}`
-  const protoLabel = PROTOCOLS.find((p) => p.value === k.protocol)?.label || '未选协议'
-  const parts = [name, protoLabel]
-  if (k.enabled === false) parts.push('停用')
-  if ((Number(k.cooldown_ms) || 0) > 0) parts.push('加载时冷却 ' + Math.ceil(Number(k.cooldown_ms) / 1000) + 's')
-  return parts.join(' · ')
+  return (k.name || '').trim() || `密钥 ${index + 1}`
 }
 
 watch(
@@ -94,12 +122,14 @@ async function openFetchModels() {
     const res = plan.kind === 'saved'
       ? await api.get<{ models: string[] }>(`/channels/${props.channelId}/models/discover?key_id=${plan.keyId}`)
       : await api.post<{ models: string[] }>('/channels/models/discover', plan.payload)
-    const existing = new Set(props.items.map((row) => row.public_name.trim()).filter(Boolean))
-    upstreamModels.value = (res.models || []).filter((name) => !existing.has(name))
-    selectedUpstreamModels.value = []
+    const names = Array.from(new Set((res.models || []).map((name) => String(name ?? '').trim()).filter(Boolean)))
+    upstreamModels.value = names
+    // 已添加的模型只用于展示（预勾选并禁用）；未添加的模型默认全部预勾选，用户可取消不想添加的。
+    selectedUpstreamModels.value = names.filter((name) => !existingUpstreamModels.value.has(name))
     discoveredKeyNote.value = key ? '本次按密钥「' + ((key.name || '').trim() || '未命名') + '」获取' : ''
     fetchOpen.value = true
-    if (!upstreamModels.value.length) message.info('上游返回的模型都已在列表中')
+    if (!names.length) message.info('上游没有返回任何模型')
+    else if (!selectedUpstreamModels.value.length) message.info('上游返回的模型都已添加')
   } catch (e: any) {
     message.error(e.message || '获取上游模型列表失败')
   } finally {
@@ -108,15 +138,14 @@ async function openFetchModels() {
 }
 
 function addFetchedModels() {
-  const existing = new Set(props.items.map((row) => row.public_name.trim()).filter(Boolean))
-  const additions = selectedUpstreamModels.value.filter((name) => !existing.has(name))
+  const additions = selectedUpstreamModels.value.filter((name) => !existingUpstreamModels.value.has(name))
   if (!additions.length) {
     message.info('没有选择新的模型')
     return
   }
   update([...props.items, ...additions.map((name) => ({
     public_name: name,
-    upstream_name: '',
+    upstream_name: name,
     enabled: true,
     ...emptyRate()
   }))])
@@ -216,56 +245,6 @@ function toggleRow(index: number, value: boolean) {
   const next = props.items.map((row, i) => (i === index ? { ...row, enabled: value } : row))
   update(next)
 }
-
-// 批量粘贴：一行一个模型，支持「对外名」或「对外名=上游名」，
-// 也接受逗号分隔。重复的对外名直接跳过并告知条数。
-const bulkDirty = useDirtyClose({
-  open: bulkOpen,
-  snapshot: () => bulkText.value,
-  onDiscard: () => {
-    bulkText.value = ''
-  }
-})
-
-function openBulk() {
-  bulkText.value = ''
-  bulkOpen.value = true
-  bulkDirty.markClean()
-}
-
-function applyBulk() {
-  const lines = bulkText.value
-    .split(/[\n,，;；]/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-  if (!lines.length) {
-    message.warning('没有可导入的内容')
-    return
-  }
-  const next = [...props.items]
-  const seen = new Set(next.map((r) => r.public_name.trim()))
-  let added = 0
-  let skipped = 0
-  for (const line of lines) {
-    const [rawName, rawUpstream] = line.split('=').map((s) => (s || '').trim())
-    if (!rawName) continue
-    if (seen.has(rawName)) {
-      skipped++
-      continue
-    }
-    seen.add(rawName)
-    next.push({
-      public_name: rawName,
-      upstream_name: rawUpstream || '',
-      enabled: true,
-    })
-    added++
-  }
-  update(next)
-  bulkText.value = ''
-  bulkOpen.value = false
-  message.success(`已添加 ${added} 条${skipped ? `，跳过重复 ${skipped} 条` : ''}`)
-}
 </script>
 
 <template>
@@ -293,9 +272,6 @@ function applyBulk() {
           :loading="fetchLoading"
           @click="openFetchModels"
         ><CloudDownloadOutlined aria-hidden="true" /> 从上游获取</a-button>
-        <a-button class="wl-tool-btn" size="small" @click="openBulk">
-          <SnippetsOutlined aria-hidden="true" /> 批量粘贴
-        </a-button>
       </div>
     </div>
 
@@ -379,28 +355,33 @@ function applyBulk() {
       @save="saveRate"
     />
 
-    <a-modal v-model:open="fetchOpen" title="从上游获取模型" :width="modalWidth(560)" centered @ok="addFetchedModels">
-      <div class="field-hint" style="margin-bottom: 8px">{{ discoveredKeyNote ? discoveredKeyNote + '。' : '' }}列表已过滤当前已有模型，添加时按同名映射</div>
-      <a-select
-        v-model:value="selectedUpstreamModels"
-        mode="multiple"
-        show-search
-        :options="upstreamModels.map((name) => ({ value: name, label: name }))"
-        placeholder="选择要添加的模型 ID"
-        style="width: 100%"
-        :max-tag-count="6"
-      />
-    </a-modal>
-
-    <a-modal v-model:open="bulkOpen" title="批量粘贴模型" :width="modalWidth(560)" centered :mask-closable="false" @cancel="bulkDirty.guardCancel" @ok="applyBulk">
-      <div class="field-hint" style="margin-bottom: 8px">
-        每行一个模型。只写模型名表示上游同名；用 <code>对外名=上游名</code> 可做映射，重复的对外名会自动跳过。
+    <a-modal v-model:open="fetchOpen" title="从上游获取模型" :width="modalWidth(560)" centered :ok-text="'添加所选'" @ok="addFetchedModels">
+      <div class="field-hint fetch-hint">
+        {{ discoveredKeyNote ? discoveredKeyNote + '。' : '' }}列表展示上游返回的全部模型：已添加的模型预勾选并标记，未添加的模型默认预勾选，取消勾选后不会添加；添加时对外模型名与上游模型名都会填入模型 ID。
       </div>
-      <a-textarea
-        v-model:value="bulkText"
-        :rows="8"
-        placeholder="deepseek-chat&#10;deepseek-reasoner=deepseek-reasoner-0813&#10;gpt-4o=openai/gpt-4o"
-      />
+      <div class="fetch-tools">
+        <span class="fetch-summary">已添加 {{ existingUpstreamModels.size }} 个 · 可添加 {{ newUpstreamCount }} 个 · 已勾选新增 {{ selectedUpstreamModels.length }} 个</span>
+        <a-button type="link" size="small" :disabled="!newUpstreamCount" @click="selectAllNewModels">全选未添加</a-button>
+        <a-button type="link" size="small" :disabled="!selectedUpstreamModels.length" @click="clearSelectedModels">清空勾选</a-button>
+      </div>
+      <div class="fetch-list" role="group" aria-label="上游模型列表">
+        <div
+          v-for="name in upstreamModels"
+          :key="name"
+          class="fetch-row"
+          :class="{ 'is-added': isUpstreamExisting(name) }"
+        >
+          <a-checkbox
+            :checked="isUpstreamChecked(name)"
+            :disabled="isUpstreamExisting(name)"
+            @update:checked="(checked: boolean) => toggleFetchedModel(name, checked)"
+          >
+            <span class="fetch-name">{{ name }}</span>
+          </a-checkbox>
+          <span v-if="isUpstreamExisting(name)" class="fetch-badge">已添加</span>
+        </div>
+        <div v-if="!upstreamModels.length" class="wl-empty">上游没有返回任何模型</div>
+      </div>
     </a-modal>
   </div>
 </template>
@@ -580,6 +561,32 @@ function applyBulk() {
 .wl-undo:hover { opacity: 0.8; }
 
 .field-hint { font-size: var(--font-size-sm); color: var(--color-text-secondary); }
+.fetch-hint { margin-bottom: 8px; line-height: 1.5; }
+.fetch-tools { display: flex; align-items: center; gap: 4px; min-height: 24px; margin-bottom: 8px; flex-wrap: wrap; }
+.fetch-summary { margin-right: auto; font-size: var(--font-size-sm); color: var(--color-text-secondary); font-variant-numeric: tabular-nums; }
+.fetch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+}
+.fetch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+}
+.fetch-row:hover { background: color-mix(in oklab, var(--color-text-secondary) 8%, transparent); }
+.fetch-row :deep(.ant-checkbox-wrapper) { flex: 1; min-width: 0; align-items: center; }
+.fetch-row.is-added :deep(.ant-checkbox-wrapper) { color: var(--color-text-secondary); }
+.fetch-name { font-family: var(--font-family-mono); font-size: var(--font-size-sm); overflow-wrap: anywhere; }
+.fetch-badge { flex: none; font-size: var(--font-size-sm); color: var(--color-text-secondary); white-space: nowrap; }
 
 /* 窄屏（640 档）：表头让位，行改两列弹性折行；字段仍完整可编辑 */
 @media (max-width: 640px) {

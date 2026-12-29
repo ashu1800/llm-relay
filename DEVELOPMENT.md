@@ -506,10 +506,10 @@ vs 一次带 offset 的全表扫描）。但界面上不处理的话，一屏几
 
 ### 渠道多密钥（2026-12）
 
-渠道管理表单用 `keys` 数组和 `models` 同事务保存。模型映射、倍率和并发上限仍属于渠道；每把上游密钥用 `models` 限定可用的对外名。`[]` 表示全部（包括以后新增的模型），新建凭据必须显式传 `models`，更新时省略范围表示保留；删除最后一个指定模型必须同步重选范围或删除凭据。每把凭据的 `protocol` 必填且必须是受支持的协议（新建、整表提交新行、单独编辑均如此；更新已有凭据时省略 `protocol` 保留原值，显式传 `""` 一律返回 400）。渠道级「默认上游协议 / 跟随渠道」已取消：`channels.protocol` 仅作旧表/旧备份兼容存储列保留，保存渠道时不再更新它，路由、转发、模型发现、连通性测试也不读取它（旧客户端走 `api_key` 单密钥兼容语法时才用该字段给目标密钥赋协议）。模型发现的未落库表单端点 `POST /channels/models/discover` 必须显式传所选密钥的 `protocol`。下游调用密钥的 `model_channels` 格式不变。路由先按渠道顺序，再按密钥 `priority, id` 升序，在重试预算内故障转移。
+渠道管理表单用 `keys` 数组和 `models` 同事务保存。模型映射、倍率和并发上限仍属于渠道。管理台界面不再提供免密选项与密钥级模型范围：每把密钥必须填写 API Key（已保存密钥留空保持原密文），保存时固定提交 `models: []`（全部模型，包括以后新增的模型）与 `no_auth: false`；后端接口与备份仍兼容旧的 `models`/`no_auth` 字段。每把凭据的 `protocol` 必填且必须是受支持的协议（新建、整表提交新行、单独编辑均如此；更新已有凭据时省略 `protocol` 保留原值，显式传 `""` 一律返回 400）。渠道级「默认上游协议 / 跟随渠道」已取消：`channels.protocol` 仅作旧表/旧备份兼容存储列保留，保存渠道时不再更新它，路由、转发、模型发现、连通性测试也不读取它（旧客户端走 `api_key` 单密钥兼容语法时才用该字段给目标密钥赋协议）。模型发现的未落库表单端点 `POST /channels/models/discover` 必须显式传所选密钥的 `protocol`。下游调用密钥的 `model_channels` 格式不变。路由先按渠道顺序，再按密钥 `priority, id` 升序，在重试预算内故障转移。
 
-- `GET/POST /channels/:id/keys`、`PUT/DELETE /channels/:id/keys/:key_id` 操作渠道凭据。编辑必须保留原 ID，留空 `api_key` 保持原密文；新建免密凭据显式传 `no_auth: true`。最后一把启用密钥不能停用或删除，暂停整个渠道请使用渠道开关。
-- `GET /channels/:id/models/discover?key_id=…` 和 `POST /channels/:id/test` 的 `key_id` 用于指定凭据；测试模型必须在这把密钥的范围内。管理接口只回显掩码，不回显原密钥。
+- `GET/POST /channels/:id/keys`、`PUT/DELETE /channels/:id/keys/:key_id` 操作渠道凭据。编辑必须保留原 ID，留空 `api_key` 保持原密文；管理台已移除免密选项，接口层仍兼容旧的 `no_auth` 字段。最后一把启用密钥不能停用或删除，暂停整个渠道请使用渠道开关。
+- `GET /channels/:id/models/discover?key_id=…` 和 `POST /channels/:id/test` 的 `key_id` 用于指定凭据；测试模型必须在这把密钥的范围内（管理台提交的密钥固定覆盖全部模型，接口层仍兼容旧密钥的 `models` 范围）。管理接口只回显掩码，不回显原密钥。
 - 旧 `channels.api_key_enc` 迁移到默认凭据（`protocol` 固化为当时的 `channels.protocol`），运行时只读 `channel_keys`。旧接口 `api_key` 可创建渠道或更新单密钥渠道（此时请求体的 `protocol` 作为该密钥的新协议），多密钥时必须明确指定目标。备份 v2 包含所有上游凭据的密文，兼容导入 v1 及含空协议（当时跟随渠道）的旧备份。备份与 `RELAY_SECRET` 请分开保管。
 
 #### 多协议混配下的原生直通与严格协议过滤（2026-12-29）

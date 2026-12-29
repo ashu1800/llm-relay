@@ -209,7 +209,7 @@ const savedConfigUnchanged = computed(() =>
 //
 // 现在的分工：
 //   · 格式类约束（必填、URL 形态）交给 rules —— 失焦即校验，错误就显示在字段下方；
-//   · 需要跨字段判断的（白名单非空、密钥协议必填与模型范围）留在 save() 里，
+//   · 需要跨字段判断的（白名单非空、密钥协议与 API Key 必填）留在 save() 里，
 //     它们不是「这个框填错了」，给字段挂红框反而指错了地方。
 const formRef = ref<FormInstance>()
 
@@ -327,7 +327,7 @@ const dirty = useDirtyClose({
 function bindingRows(items: ChannelBinding[]): WhitelistRow[] {
   return items.map((b) => ({
     public_name: b.public_name,
-    upstream_name: b.upstream_name === b.public_name ? '' : b.upstream_name,
+    upstream_name: b.upstream_name,
     enabled: b.enabled,
     ...pickRate(b)
   }))
@@ -556,7 +556,7 @@ async function save() {
     message.warning('请至少填一个模型：没有白名单的渠道不会参与任何路由')
     return
   }
-  const keyError = validateKeysForSave(form.keys, models.map((m) => m.public_name))
+  const keyError = validateKeysForSave(form.keys)
   if (keyError) {
     await nextTick()
     document.querySelector('.channel-edit-modal .key-error')?.scrollIntoView({ block: 'center' })
@@ -718,9 +718,8 @@ interface ChannelTestResult {
 // ---- 测试连通性：先选凭据与模型，再测 ----
 //
 // 测试必须能指定上游密钥（POST /channels/:id/test { key_id, model, prompt }）：
-// 多密钥渠道里不同密钥的模型范围不同，不选凭据就说不清测的是哪一把。
-// 模型下拉跟着所选凭据范围收窄（models:[] = 全部启用模型），与后端
-// pickTestBinding 同口径；选「自动」时后端按优先级挑启用密钥。
+// 多密钥渠道里不同密钥的协议、启用状态与冷却不同，不选凭据就说不清测的是哪一把。
+// 模型下拉列出渠道全部启用模型（密钥级模型范围已移除）；选「自动」时后端按优先级挑启用密钥。
 const testModal = ref({
   open: false,
   row: null as ChannelRow | null,
@@ -744,7 +743,6 @@ const testKeyChoices = computed(() => {
     if ((Number(k.cooldown_ms) || 0) > 0) {
       parts.push('加载时冷却 ' + Math.ceil(Number(k.cooldown_ms) / 1000) + 's')
     }
-    parts.push((k.models || []).length ? '限定 ' + (k.models || []).length + ' 个模型' : '全部模型')
     list.push({ value: id, label: parts.join(' · ') })
   }
   return list
@@ -998,8 +996,7 @@ function keyListTip(row: ChannelRow): string {
   const lines: string[] = []
   for (const k of keys) {
     const name = (k.name || '').trim() || '未命名密钥'
-    const scope = !Array.isArray(k.models) ? '范围无效' : k.models.length ? '限定 ' + (k.models || []).length + ' 个模型' : '全部模型'
-    const parts = [name, protocolLabel(k.protocol), k.enabled === false ? '停用' : '启用', scope]
+    const parts = [name, protocolLabel(k.protocol), k.enabled === false ? '停用' : '启用']
     if ((Number(k.cooldown_ms) || 0) > 0) {
       parts.push('加载时冷却 ' + Math.ceil(Number(k.cooldown_ms) / 1000) + ' 秒')
     }
@@ -1010,7 +1007,7 @@ function keyListTip(row: ChannelRow): string {
 
 function modelListTip(row: ChannelRow): string {
   const names = row.models || []
-  if (!names.length) return '当前没有可路由模型：白名单为空，或启用密钥的模型范围都没覆盖到'
+  if (!names.length) return '当前没有可路由模型：模型白名单为空，或没有启用中的上游密钥'
   return '可路由模型（启用白名单中有启用密钥覆盖的模型）：' + names.join('、')
 }
 
@@ -1483,8 +1480,7 @@ onMounted(async () => {
             </a-form-item>
           </div>
         </section>
-        <ChannelKeysEditor v-model="form.keys" :show-errors="showKeyErrors"
-          :model-options="form.models.map(m => m.public_name).filter(Boolean)" />
+        <ChannelKeysEditor v-model="form.keys" :show-errors="showKeyErrors" />
         <section class="channel-models" aria-label="模型列表">
           <ModelWhitelistEditor
             v-model:items="form.models"
@@ -1614,13 +1610,17 @@ onMounted(async () => {
 .channel-anchor-id { font-size: var(--font-size-sm); color: var(--color-text-secondary); }
 .live-probe-btn, .preset-select { margin-left: auto; }
 .preset-select { width: 152px; }
-.base-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
-.base-fields > .base-proxy { grid-column: 1; grid-row: 2; margin-right: 0; }
-.base-fields > .base-limit { grid-column: 2; grid-row: 2; justify-self: end; width: 120px; }
+/* 基础配置四列一行：名称 / 上游地址 / 出站代理 / 并发上限。
+   窄屏（≤768px）回退为两列堆叠（代理占左列、并发上限占右列）。 */
+.base-fields {
+  display: grid;
+  grid-template-columns: minmax(160px, 1.15fr) minmax(180px, 1.4fr) minmax(120px, 0.95fr) 104px;
+  gap: 12px;
+}
 @media (max-width: 768px) {
   .base-fields { grid-template-columns: minmax(0, 1fr) 104px; }
   .base-fields > * { grid-column: 1 / -1; }
-  .base-fields > .base-proxy { grid-column: 1; grid-row: auto; margin-right: 0; }
+  .base-fields > .base-proxy { grid-column: 1; grid-row: auto; }
   .base-fields > .base-limit { grid-column: 2; grid-row: auto; width: 100%; }
   :global(.channel-edit-modal .ant-modal-body) { padding-inline: 12px; }
 }
