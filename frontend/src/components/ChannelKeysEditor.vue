@@ -36,7 +36,7 @@ function remove(index: number) {
   <section ref="panel" class="key-editor" aria-label="上游密钥">
     <header class="key-heading">
       <h3>上游密钥</h3><span class="key-count">{{ keys.length }}</span>
-      <a-tooltip title="每把密钥独立指定自己的上游协议（必填），同渠道可混用不同协议；优先级数字越小越先尝试，相同则按密钥 ID 升序。密钥默认适用于渠道全部模型。">
+      <a-tooltip title="每把密钥独立指定自己的上游协议（必填），同渠道可混用不同协议；优先级数字越小越先尝试，相同则按密钥 ID 升序。模型范围由「从上游获取」时用哪把密钥添加决定；未添加过模型的密钥适用于渠道全部模型。">
         <InfoCircleOutlined class="key-help" tabindex="0" aria-label="密钥优先级及协议说明" />
       </a-tooltip>
       <a-button class="add-key" size="small" @click="add"><PlusOutlined />添加密钥</a-button>

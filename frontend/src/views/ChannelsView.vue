@@ -32,9 +32,11 @@ import EmptyState from '@/components/EmptyState.vue'
 import ChannelKeysEditor from '@/components/ChannelKeysEditor.vue'
 import {
   type ChannelKeyDraft,
+  bindModelScopes,
   defaultKeyDraft,
   keysPayload,
   normaliseKeyDrafts,
+  restrictKeyScope,
   sameUpstreamConfig,
   testableModels,
   validateKeysForSave
@@ -289,15 +291,16 @@ function openCreate() {
 // 空白表单：新建、以及放弃改动后复位时共用同一份定义。
 // 注意它**不**碰 openSeq —— 作废在途回填是调用方的事（见两处 openSeq++）
 function blankForm() {
+  const firstKey = defaultKeyDraft()
   Object.assign(form, {
     name: '',
     base_url: '',
-    keys: [defaultKeyDraft()] as ChannelKeyDraft[],
+    keys: [firstKey] as ChannelKeyDraft[],
     proxy_id: 0,
     icon: '',
     max_concurrency: 10,
     models: [
-      { public_name: '', upstream_name: '', enabled: true, ...emptyRate() }
+      { public_name: '', upstream_name: '', enabled: true, ...emptyRate(), scope_uids: [firstKey.uid] }
     ]
   })
 }
@@ -389,8 +392,11 @@ async function openEdit(row: ChannelRow) {
     form.proxy_id = fresh.proxy_id || 0
     form.icon = fresh.icon || ''
     form.max_concurrency = Number(fresh.extra_config?.max_concurrency) || 0
-    form.models = bindingRows(modelsRes.items)
-    form.keys = normaliseKeyDrafts(keysRes.items)
+    const keys = normaliseKeyDrafts(keysRes.items)
+    form.keys = keys
+    // 回填时把每把密钥的 models 范围映射到模型列表行（scope_uids），
+    // 保存时再据此生成 models —— 改名/删除行自动跟随，不会留下失效引用。
+    form.models = bindModelScopes(bindingRows(modelsRes.items), keys)
     dirty.markClean()
   } catch (e: any) {
     if (seq !== openSeq) return
@@ -455,7 +461,7 @@ async function save() {
     message.warning('请至少填一个模型：没有白名单的渠道不会参与任何路由')
     return
   }
-  const keyError = validateKeysForSave(form.keys)
+  const keyError = validateKeysForSave(form.keys, form.models)
   if (keyError) {
     await nextTick()
     document.querySelector('.channel-edit-modal .key-error')?.scrollIntoView({ block: 'center' })
@@ -479,7 +485,7 @@ async function save() {
       // 否则改一次并发就把它们抹掉了
       extra_config: buildExtraConfig((editing.value?.extra_config as any) || {}),
       models,
-      keys: keysPayload(form.keys)
+      keys: keysPayload(form.keys, form.models)
     }
     if (editing.value) {
       await api.put('/channels/' + editing.value.id, payload)
@@ -1383,6 +1389,7 @@ onMounted(async () => {
             :keys="form.keys"
             :discover-config="{ base_url: form.base_url, proxy_id: form.proxy_id || 0 }"
             :saved-config-unchanged="savedConfigUnchanged"
+            @restrict-key="(keyIndex: number) => (form.keys = restrictKeyScope(form.keys, keyIndex))"
           />
         </section>
       </a-form>

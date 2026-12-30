@@ -4,17 +4,27 @@
 // 后端契约（backend/internal/api/admin_channel_keys.go、admin_channel_probe.go、
 // admin_channel_models.go）：
 //   - 每把密钥：id / name(1..64) / api_key / enabled / priority(0..9999)
-//     / protocol（必填，每把密钥显式指定）
-//   - 管理台不再提供免密与密钥级模型范围：密钥必须填写 API Key（已保存密钥留空保持原密文），
-//     模型范围固定为全部模型（提交 models: []、no_auth: false）
+//     / models（[] 表示全部模型；非空是白名单对外名的子集）/ protocol（必填，每把密钥显式指定）
+//   - 管理台不再提供免密与密钥行内的模型范围多选：密钥必须填写 API Key（已保存密钥留空保持原密文）。
+//     模型范围内置为「从上游获取模型列表时用该密钥添加的模型」：模型列表行上的
+//     scope_uids 记录归属哪把密钥，保存时据此生成每把密钥的 models；从未通过获取
+//     限定范围的密钥提交 models: []（全部模型，包括以后新增的模型）。
 //   - 渠道不再存在「默认上游协议」，protocol 不允许为空串「跟随渠道」
 //   - 编辑必须保留原 id，且至少保留一把启用的密钥
 //   - GET /channels/:id/models/discover?key_id=… 只探测已保存凭据；表单凭据走
 //     POST /channels/models/discover
-//   - POST /channels/:id/test 用 key_id 指定凭据
+//   - POST /channels/:id/test 用 key_id 指定凭据；测试模型必须在这把密钥的范围内
 import { PROTOCOLS } from '@/api/types'
 
+export interface ModelScopeRow {
+  public_name: string
+  /** 前端表单字段（不提交后端）：该模型归属哪些密钥（ChannelKeyDraft.uid） */
+  scope_uids?: string[]
+}
+
 export interface ChannelKeyDraft {
+  /** 前端表单内的稳定标识（不提交后端）：模型列表行按它记录归属密钥 */
+  uid: string
   id?: number
   name: string
   api_key: string
@@ -25,6 +35,10 @@ export interface ChannelKeyDraft {
   protocol: string
   /** 接口回填时记录的已保存协议，用于判断编辑中协议是否改过 */
   protocol_saved?: string
+  /** 回填的模型范围（后端 models）：空 = 全部模型；非空 = 仅这些对外模型名 */
+  models: string[]
+  /** 是否已被限定为显式模型范围：从上游获取添加模型或回填的 models 非空时为 true */
+  scope_explicit: boolean
   cooldown_ms?: number
 }
 
@@ -37,6 +51,12 @@ export interface ChannelKeyPayload {
   priority: number
   models: string[]
   protocol: string
+}
+
+let keyUidSeq = 0
+function nextKeyUid(): string {
+  keyUidSeq++
+  return 'key-draft-' + keyUidSeq
 }
 
 // 允许的密钥协议与后端 model.ValidChannelKeyProtocol 同一份来源（不含空串）。
@@ -52,7 +72,16 @@ function trimText(v: unknown): string {
 
 /** 新建渠道的初始密钥：协议默认未选（空串），要求用户显式选择；也可由调用方传入模板协议预填。 */
 export function defaultKeyDraft(protocol = ''): ChannelKeyDraft {
-  return { name: '默认密钥', api_key: '', enabled: true, priority: 0, protocol }
+  return {
+    uid: nextKeyUid(),
+    name: '默认密钥',
+    api_key: '',
+    enabled: true,
+    priority: 0,
+    protocol,
+    models: [],
+    scope_explicit: false
+  }
 }
 
 function nextKeyName(keys: ChannelKeyDraft[]): string {
@@ -70,11 +99,14 @@ function nextKeyName(keys: ChannelKeyDraft[]): string {
 export function nextKeyDraft(keys: ChannelKeyDraft[]): ChannelKeyDraft {
   const prefillProtocol = (keys || []).map((k) => trimText(k.protocol)).find((p) => p !== '') || ''
   return {
+    uid: nextKeyUid(),
     name: nextKeyName(keys || []),
     api_key: '',
     enabled: true,
     priority: Math.min(KEY_PRIORITY_MAX, (keys || []).length),
-    protocol: prefillProtocol
+    protocol: prefillProtocol,
+    models: [],
+    scope_explicit: false
   }
 }
 
@@ -87,7 +119,13 @@ export function normaliseKeyDrafts(items: any[] | null | undefined): ChannelKeyD
   return (items || []).map((raw: any) => {
     const src = raw || {}
     const protocol = trimText(src.protocol)
+    const id = Number(src.id) || 0
+    const rawModels = src.models
+    const models = Array.isArray(rawModels)
+      ? Array.from(new Set(rawModels.map((m: any) => trimText(m)).filter(Boolean)))
+      : []
     const k: ChannelKeyDraft = {
+      uid: id > 0 ? 'key-' + id : nextKeyUid(),
       name: String(src.name ?? ''),
       api_key: '',
       api_key_hint: String(src.api_key_hint ?? ''),
@@ -96,26 +134,60 @@ export function normaliseKeyDrafts(items: any[] | null | undefined): ChannelKeyD
       protocol,
       // 标记回填时的协议，planModelDiscover 据此判断是否改过
       protocol_saved: protocol,
+      models,
+      // 后端 models 非空 = 这把密钥被限定到显式范围；空 = 全部模型（含今后新增）
+      scope_explicit: models.length > 0,
       cooldown_ms: Number(src.cooldown_ms) || 0
     }
-    const id = Number(src.id) || 0
     if (id > 0) k.id = id
     return k
   })
 }
 
-/** 提交给渠道整表接口的 keys 载荷（字段名与后端 channelKeyPayload 标签一致） */
-export function keysPayload(keys: ChannelKeyDraft[]): ChannelKeyPayload[] {
+/** 把回填的密钥模型范围映射到模型列表行：scope_uids 标记该行归属哪些密钥。 */
+export function bindModelScopes<T extends ModelScopeRow>(rows: T[], keys: ChannelKeyDraft[]): Array<T & { scope_uids: string[] }> {
+  const list = keys || []
+  return (rows || []).map((row) => {
+    const name = trimText(row.public_name)
+    const scope = name
+      ? list.filter((k) => k.scope_explicit && (k.models || []).includes(name)).map((k) => k.uid)
+      : []
+    return { ...row, scope_uids: scope }
+  })
+}
+
+/** 把第 index 把密钥标记为显式模型范围（从上游获取添加模型时调用）。 */
+export function restrictKeyScope(keys: ChannelKeyDraft[], index: number): ChannelKeyDraft[] {
+  return (keys || []).map((k, i) => (i === index ? { ...k, scope_explicit: true } : k))
+}
+
+/** 显式范围密钥在当前模型列表里实际拥有的对外模型名（按白名单顺序去重）。 */
+function scopedModels(key: ChannelKeyDraft, rows: ModelScopeRow[]): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const row of rows || []) {
+    if (!(row.scope_uids || []).includes(key.uid)) continue
+    const name = trimText(row.public_name)
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    out.push(name)
+  }
+  return out
+}
+
+/** 提交给渠道整表接口的 keys 载荷（字段名与后端 channelKeyPayload 标签一致）。 */
+export function keysPayload(keys: ChannelKeyDraft[], rows: ModelScopeRow[] = []): ChannelKeyPayload[] {
   return (keys || []).map((k) => ({
     id: Number(k.id) || 0,
     name: trimText(k.name),
     // 已保存密钥留空保持原密文；新建密钥必须已通过 API Key 校验
     api_key: String(k.api_key ?? ''),
-    // 管理台已移除免密与密钥级模型范围：固定 false / []，每把密钥都默认覆盖全部模型
     no_auth: false,
     enabled: k.enabled !== false,
     priority: Number(k.priority) || 0,
-    models: [],
+    // 模型范围 = 从上游获取时归属到这把密钥的模型列表行；
+    // 从未限定过的密钥提交 []（全部模型，包括今后新增的模型）。
+    models: k.scope_explicit ? scopedModels(k, rows) : [],
     // 每把密钥独立协议：始终显式提交非空 protocol（空串由保存前校验拦截）
     protocol: trimText(k.protocol)
   }))
@@ -155,7 +227,7 @@ export function keyDraftErrors(keys: ChannelKeyDraft[]): string[] {
 }
 
 /** 保存前校验整个 keys 表。返回第一条错误文案；null 表示通过。 */
-export function validateKeysForSave(keys: ChannelKeyDraft[]): string | null {
+export function validateKeysForSave(keys: ChannelKeyDraft[], rows?: ModelScopeRow[]): string | null {
   const list = keys || []
   if (!list.length) return '至少需要一把渠道密钥'
   for (let i = 0; i < list.length; i++) {
@@ -168,6 +240,18 @@ export function validateKeysForSave(keys: ChannelKeyDraft[]): string | null {
   }
   if (!list.some((k) => k.enabled !== false)) {
     return '请至少保留一把启用的密钥，暂停整个渠道请停用渠道'
+  }
+  if (rows) {
+    // 显式范围密钥的模型被全部删除时不能提交 []（后端会把 [] 当「全部模型」，
+    // 等于静默扩权）。这里拦住，由用户重新获取模型或删除这把密钥。
+    for (let i = 0; i < list.length; i++) {
+      const k = list[i]
+      if (!k.scope_explicit) continue
+      if (scopedModels(k, rows).length === 0) {
+        const name = trimText(k.name) || '第 ' + (i + 1) + ' 把'
+        return '密钥「' + name + '」的模型范围为空：它添加的模型已全部删除，请重新从上游获取模型或删除这把密钥'
+      }
+    }
   }
   return null
 }
@@ -273,11 +357,18 @@ export function sameUpstreamConfig(
 
 // ---- 连通性测试：按所选凭据确定可选模型 ----
 
+/** 密钥的 models 为空表示覆盖全部模型；非空时只覆盖列出的对外模型名。 */
+function keyCoversModel(key: Partial<ChannelKeyDraft>, name: string): boolean {
+  const scope = Array.isArray(key.models) ? key.models : []
+  return scope.length === 0 || scope.includes(name)
+}
+
 /**
  * 给定渠道启用中的模型名、密钥表与选中的 keyId（0 = 自动），返回可测试的模型。
  *
- * 密钥级模型范围已移除：只要所选凭据存在（自动模式下至少有一把启用凭据），
- * 渠道全部启用模型都可测。保留 keyId/keys 校验：未知 keyId 或没有可用启用凭据时返回空数组。
+ * 与后端 pickTestBinding 同口径：指定密钥时只返回该密钥模型范围内的模型；
+ * 自动模式返回至少被一把启用密钥覆盖的模型（models 为空 = 全部模型）。
+ * 未知 keyId 或没有可用启用凭据时返回空数组。
  */
 export function testableModels(
   enabledModels: string[],
@@ -287,9 +378,11 @@ export function testableModels(
   const models = Array.from(new Set(enabledModels.map(String)))
   const list = Array.from(keys || [])
   const wanted = Number(keyId) || 0
-  const scope = wanted > 0
-    ? list.filter((k) => (Number(k.id) || 0) === wanted)
-    : list.filter((k) => k.enabled !== false)
-  if (!scope.length) return []
-  return models
+  if (wanted > 0) {
+    const key = list.find((k) => (Number(k.id) || 0) === wanted)
+    return key ? models.filter((m) => keyCoversModel(key, m)) : []
+  }
+  const enabled = list.filter((k) => k.enabled !== false)
+  if (!enabled.length) return []
+  return models.filter((m) => enabled.some((k) => keyCoversModel(k, m)))
 }

@@ -1,14 +1,18 @@
 <script lang="ts">
 import type { ChannelRate } from './ChannelRateEditor.vue'
+import type { ModelScopeRow } from './channelKeys'
 
 // WhitelistRow 是渠道模型白名单里的一行：客户端请求 public_name，
 // 转发时替换成 upstream_name（留空则同名）。
+//
+// scope_uids 是表单本地字段（不提交后端）：记录这一行是通过哪把密钥
+// 「从上游获取」添加的。保存时按它生成每把密钥的 models 范围。
 //
 // 2026-10-27：单价来自随版本发布的内置美元目录，渠道只保留倍率与时段规则。
 // 这一行只保留**渠道倍率**与时段规则 —— 它们表达「这条渠道比标价贵/便宜
 // 多少」，与「某个模型值多少钱」是两个问题。
 // 倍率字段用 Partial：老数据与「还没配倍率」的行都不带这些字段。
-export interface WhitelistRow extends Partial<ChannelRate> {
+export interface WhitelistRow extends Partial<ChannelRate>, ModelScopeRow {
   public_name: string
   upstream_name: string
   enabled: boolean
@@ -40,7 +44,11 @@ const props = defineProps<{
   /** 已保存渠道且地址/协议/代理未改（GET ?key_id= 保存凭据的前提） */
   savedConfigUnchanged?: boolean
 }>()
-const emit = defineEmits<{ (e: 'update:items', v: WhitelistRow[]): void }>()
+const emit = defineEmits<{
+  (e: 'update:items', v: WhitelistRow[]): void
+  /** 从上游获取并添加模型后，把第 keyIndex 把密钥限定为显式模型范围 */
+  (e: 'restrict-key', keyIndex: number): void
+}>()
 
 const fetchOpen = ref(false)
 const fetchLoading = ref(false)
@@ -83,6 +91,19 @@ function selectAllNewModels() {
 
 function clearSelectedModels() {
   selectedUpstreamModels.value = []
+}
+
+// 当前工具栏「选择探测密钥」选中的那把密钥下标；没有密钥时为 -1。
+function currentKeyIndex(): number {
+  const keys = props.keys || []
+  if (!keys.length) return -1
+  return Math.min(Math.max(selectedKeyIndex.value, 0), keys.length - 1)
+}
+
+// 手动添加的行归属当前选中的密钥（单密钥渠道即那把唯一的密钥）。
+function currentKeyUid(): string {
+  const idx = currentKeyIndex()
+  return idx >= 0 ? (props.keys || [])[idx].uid : ''
 }
 
 const keyChoices = computed(() => (props.keys || []).map((k, i) => ({
@@ -143,12 +164,20 @@ function addFetchedModels() {
     message.info('没有选择新的模型')
     return
   }
-  update([...props.items, ...additions.map((name) => ({
-    public_name: name,
-    upstream_name: name,
-    enabled: true,
-    ...emptyRate()
-  }))])
+  const idx = currentKeyIndex()
+  const key = idx >= 0 ? (props.keys || [])[idx] : null
+  update([
+    ...props.items,
+    ...additions.map((name) => ({
+      public_name: name,
+      upstream_name: name,
+      enabled: true,
+      ...emptyRate(),
+      // 通过哪把密钥获取并添加，模型范围就归属哪把密钥
+      scope_uids: key ? [key.uid] : []
+    }))
+  ])
+  if (key) emit('restrict-key', idx)
   fetchOpen.value = false
   message.success(`已添加 ${additions.length} 个模型`)
 }
@@ -178,9 +207,10 @@ function saveRate(cfg: ChannelRate) {
 }
 
 function addRow() {
+  const uid = currentKeyUid()
   update([
     ...props.items,
-    { public_name: '', upstream_name: '', enabled: true, ...emptyRate() }
+    { public_name: '', upstream_name: '', enabled: true, ...emptyRate(), scope_uids: uid ? [uid] : [] }
   ])
 }
 
@@ -229,7 +259,17 @@ onBeforeUnmount(() => {
 })
 
 function setField(index: number, field: 'public_name' | 'upstream_name', value: string) {
-  const next = props.items.map((row, i) => (i === index ? { ...row, [field]: value } : row))
+  const next = props.items.map((row, i) => {
+    if (i !== index) return row
+    // 首次给空行填模型名（新建渠道的初始空行等）默认归到当前选中的密钥：
+    // 否则在显式范围密钥下新行没有任何密钥覆盖，保存后不可路由。
+    // 已有行改名保持原归属，不借此把模型扩给别的密钥。
+    if (field === 'public_name' && value.trim() && !row.public_name.trim() && !(row.scope_uids || []).length) {
+      const uid = currentKeyUid()
+      if (uid) return { ...row, [field]: value, scope_uids: [uid] }
+    }
+    return { ...row, [field]: value }
+  })
   update(next)
 }
 
