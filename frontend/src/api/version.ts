@@ -64,6 +64,12 @@ export interface UpdateTask {
   started_at: string
   done: boolean
   failed: boolean
+  /**
+   * 替换文件后自动无感交接的结果（Linux + systemd Type=notify）：
+   * '' / 缺省 = 未尝试；'pending' = 正在交接；'ok' = 新进程已接手；
+   * 'failed' = 尝试失败，老进程继续服务（界面回到手动重启入口）。
+   */
+  handoff?: string
   logs?: string[]
 }
 

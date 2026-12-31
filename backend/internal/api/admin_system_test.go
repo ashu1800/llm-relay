@@ -68,9 +68,11 @@ func TestHealthzExposesUptimeMs(t *testing.T) {
 		t.Fatalf("healthz 应当回 200，实际 %d", w.Code)
 	}
 	var body struct {
-		Status   string `json:"status"`
-		Uptime   string `json:"uptime"`
-		UptimeMs int64  `json:"uptime_ms"`
+		Status     string `json:"status"`
+		Version    string `json:"version"`
+		Uptime     string `json:"uptime"`
+		UptimeMs   int64  `json:"uptime_ms"`
+		HotRestart *bool  `json:"hot_restart"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
 		t.Fatalf("响应不是合法 JSON: %v（%s）", err, w.Body.String())
@@ -81,6 +83,14 @@ func TestHealthzExposesUptimeMs(t *testing.T) {
 	// 3 秒前启动 → 3000ms 上下；给足余量，只要求「是同量级的毫秒数」
 	if body.UptimeMs < 2900 || body.UptimeMs > 5000 {
 		t.Errorf("uptime_ms 应约为 3000，实际 %d", body.UptimeMs)
+	}
+	// 部署脚本（deploy/install.sh）升级前靠这两个字段判断能否无感升级：
+	// version 用来确认新版本已接手，hot_restart 在非 Linux/非 systemd 下为 false。
+	if body.Version == "" {
+		t.Error("healthz 应带 version 字段，供升级脚本确认新进程版本")
+	}
+	if body.HotRestart == nil {
+		t.Error("healthz 应带 hot_restart 字段（旧版本没有它，脚本据此回退硬重启）")
 	}
 }
 

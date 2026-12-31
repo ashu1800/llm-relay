@@ -28,7 +28,9 @@
 # 即从登录链路退役，登录凭据完全由你掌控；之后可在「系统设置 →
 # 登录认证」里改密、换绑或切换方式（切换需验证当前凭据）。
 #
-# 重装安全性：重复运行本脚本就是升级。数据库密码、RELAY_SECRET、
+# 重装安全性：重复运行本脚本就是升级（Linux + systemd Type=notify 下无感：
+# 替换二进制后通知运行中的进程把监听套接字交给新进程，在途请求不中断；
+# 改了配置/单元或从旧版本升级时自动回退 systemctl restart）。数据库密码、RELAY_SECRET、
 # RELAY_ADMIN_KEY 从已有 .env 原样沿用（沿用不了会随机新生成并打印），
 # 升级前自动把数据库备份到 $INSTALL_DIR/backups/。已有的认证状态
 # 存在数据库里，升级不会重置。
@@ -218,6 +220,40 @@ su - postgres -c "psql -c \"GRANT ALL PRIVILEGES ON DATABASE ${DB_NAME} TO ${DB_
 # PostgreSQL 15+ 起 public schema 默认不再给普通用户建表权限，必须显式授予
 su - postgres -c "psql -d ${DB_NAME} -c \"GRANT ALL ON SCHEMA public TO ${DB_USER}\"" >/dev/null
 
+# ---------------- 升级前探测（无感升级用） --------------------------------
+# 无感升级 = 不停服务换二进制：老进程把监听套接字交给新二进制（子进程），
+# 自己排空在途请求后退出。它要求运行中的旧进程声明支持（/healthz 的
+# hot_restart=true，即 Linux + systemd Type=notify），且本次没有改单元或 .env
+# （无感交接的新进程继承老进程的环境变量，改端口/主密钥/数据库等配置必须
+# systemctl restart 才会重新读取）。任一条件不满足都回退 systemctl restart
+# （见文件末尾「重启服务」段）。
+#
+# 必须在替换二进制与重写 .env/unit 之前探测：替换之后 /healthz 仍是旧进程
+# 在应答，而旧文件已经不在磁盘上了。
+env_body() {
+  # .env 去掉「由 install.sh 生成于 …」时间戳注释后的内容：时间戳每次都变，
+  # 不代表配置变了。
+  [ -f "$1" ] || return 0
+  grep -v '^# 由 install.sh 生成于' "$1" || true
+}
+OLD_MAIN_PID=""
+OLD_UNIT_TYPE=""
+OLD_UNIT_CONTENT=""
+OLD_ENV_BODY=""
+BEFORE_UPTIME=""
+HOT_CAPABLE=0
+if [ -x "$INSTALL_DIR/llm-relay" ] && systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+  OLD_MAIN_PID="$(systemctl show -p MainPID --value "$SERVICE" 2>/dev/null || true)"
+  OLD_UNIT_TYPE="$(systemctl show -p Type --value "$SERVICE" 2>/dev/null || true)"
+  OLD_UNIT_CONTENT="$(cat "/etc/systemd/system/${SERVICE}.service" 2>/dev/null || true)"
+  OLD_ENV_BODY="$(env_body "$ENV_FILE")"
+  HEALTH_JSON="$(curl -fsS -m 3 "http://127.0.0.1:${PORT}/healthz" 2>/dev/null || true)"
+  BEFORE_UPTIME="$(printf '%s' "$HEALTH_JSON" | sed -nE 's/.*"uptime_ms"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p')"
+  case "$HEALTH_JSON" in
+    *'"hot_restart":true'*) HOT_CAPABLE=1 ;;
+  esac
+fi
+
 # ---------------- 升级前备份 ----------------------------------------------
 if [ -x "$INSTALL_DIR/llm-relay" ]; then
   log "检测到已有安装，先备份数据库"
@@ -233,7 +269,10 @@ fi
 
 # ---------------- 安装 ----------------------------------------------------
 log "安装到 $INSTALL_DIR"
-install -m 0755 "$TMP/llm-relay" "$INSTALL_DIR/llm-relay"
+# 先写到同目录临时名再 rename：正在运行的旧进程仍持有旧 inode 继续服务，
+# 新文件原子就位（无感升级时新进程 exec 的就是这份）。
+install -m 0755 "$TMP/llm-relay" "$INSTALL_DIR/llm-relay.new"
+mv -f "$INSTALL_DIR/llm-relay.new" "$INSTALL_DIR/llm-relay"
 if [ -f "$TMP/rotate-secret" ]; then
   install -m 0755 "$TMP/rotate-secret" "$INSTALL_DIR/rotate-secret"
 else
@@ -245,6 +284,16 @@ fi
 if [ -f "$TMP/deploy/restore.sh" ]; then
   install -m 0755 "$TMP/deploy/restore.sh" "$INSTALL_DIR/deploy/restore.sh"
 fi
+
+# 重写 .env 与单元文件前先备份旧内容：旧进程还在服务，而 systemd 的
+# EnvironmentFile 读的就是这个文件 —— 写到一半时如果旧进程恰好重读
+# （比如某次无感交接成功、新进程重新加载环境），会读到不完整的配置。
+# 写完且内容与旧版无实质差异时恢复旧文件（保留原时间戳注释），
+# 这样「没改配置」的升级可以无感交接（条件之一是 .env 实质内容未变）。
+ENV_BACKUP=""
+UNIT_BACKUP=""
+if [ -f "$ENV_FILE" ]; then ENV_BACKUP="$TMP/env.backup"; cp "$ENV_FILE" "$ENV_BACKUP"; fi
+if [ -f "/etc/systemd/system/${SERVICE}.service" ]; then UNIT_BACKUP="$TMP/unit.backup"; cp "/etc/systemd/system/${SERVICE}.service" "$UNIT_BACKUP"; fi
 
 cat > "$ENV_FILE" <<EOF
 # 由 install.sh 生成于 $(date -Iseconds)
@@ -279,6 +328,11 @@ RELAY_RETRY_SAME_UPSTREAM_DELAY=500ms
 TZ=Asia/Shanghai
 EOF
 chmod 600 "$ENV_FILE"
+# 内容实质未变（仅时间戳不同）→ 还原旧文件，避免旧进程运行中读到半写的 .env
+if [ -n "$ENV_BACKUP" ] && [ "$(env_body "$ENV_BACKUP")" = "$(env_body "$ENV_FILE")" ]; then
+  cp "$ENV_BACKUP" "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
+fi
 
 log "写入 systemd 服务"
 cat > "/etc/systemd/system/${SERVICE}.service" <<EOF
@@ -314,10 +368,51 @@ ProtectHome=true
 [Install]
 WantedBy=multi-user.target
 EOF
+# 单元内容实质未变（去掉 daemon-reload 后时间戳无关）→ 还原旧文件
+if [ -n "$UNIT_BACKUP" ] && cmp -s "$UNIT_BACKUP" "/etc/systemd/system/${SERVICE}.service"; then
+  cp "$UNIT_BACKUP" "/etc/systemd/system/${SERVICE}.service"
+fi
 
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null 2>&1 || true
-systemctl restart "$SERVICE"
+
+# ---------------- 重启服务（优先无感升级） --------------------------------
+# 条件全部满足才发 SIGUSR2 触发无感交接，否则回退 systemctl restart：
+#   · 旧进程在运行、声明支持无感交接（hot_restart=true，旧版本没有这个字段）；
+#   · 单元文件与 .env 的实质内容都没变（改配置必须硬重启才会重新加载）。
+CAN_HOT_UPGRADE=0
+if [ -n "$OLD_MAIN_PID" ] && [ "$OLD_MAIN_PID" != "0" ] \
+   && [ "$OLD_UNIT_TYPE" = "notify" ] && [ "$HOT_CAPABLE" = "1" ] \
+   && [ -n "$BEFORE_UPTIME" ] \
+   && [ "$OLD_UNIT_CONTENT" = "$(cat "/etc/systemd/system/${SERVICE}.service" 2>/dev/null || true)" ] \
+   && [ "$OLD_ENV_BODY" = "$(env_body "$ENV_FILE")" ]; then
+  CAN_HOT_UPGRADE=1
+fi
+
+HOT_DONE=0
+if [ "$CAN_HOT_UPGRADE" = "1" ]; then
+  log "无感升级：通知运行中的进程交接监听套接字（服务不中断）"
+  if kill -USR2 "$OLD_MAIN_PID" 2>/dev/null; then
+    # 等新进程接手：探到 uptime 比升级前小（新进程刚启动）。
+    # 交接失败时老进程会退回退出、由 systemd 拉起新版本（uptime 同样变小）；
+    # 超时则回退硬重启，保证升级落地。
+    for _ in $(seq 1 60); do
+      H="$(curl -fsS -m 2 "http://127.0.0.1:${PORT}/healthz" 2>/dev/null || true)"
+      UP="$(printf '%s' "$H" | sed -nE 's/.*"uptime_ms"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p')"
+      if [ -n "$UP" ] && [ "$UP" -lt "$BEFORE_UPTIME" ]; then
+        HOT_DONE=1
+        break
+      fi
+      sleep 0.5
+    done
+  fi
+fi
+if [ "$HOT_DONE" = "1" ]; then
+  ok "无感升级已生效：新进程已接手，老进程在后台排空在途请求"
+else
+  [ "$CAN_HOT_UPGRADE" = "1" ] && warn "无感升级未在预期时间内完成，回退为重启服务"
+  systemctl restart "$SERVICE"
+fi
 
 log "等待健康检查"
 OK=0

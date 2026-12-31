@@ -231,6 +231,9 @@ func TestCanonicalExePath(t *testing.T) {
 		{"rollback-from 还原成正位", exe + ".rollback-from", exe},
 		{"moveAside 还原成正位", exe + ".20261105-142709", exe},
 		{"moveAside 带序号也还原", exe + ".20261105-142709-2", exe},
+		// deploy/install.sh 用 mv 原子覆盖二进制后，旧进程的 /proc/self/exe
+		// 会带 (deleted) 尾巴；不还原的话 install.sh 触发的无感交接会 exec 失败。
+		{"Linux deleted 尾巴还原成正位", exe + " (deleted)", exe},
 		{"正位不存在时原样返回", filepath.Join(dir, "gone.backup"), filepath.Join(dir, "gone.backup")},
 		{"名字里没有点的不动", filepath.Join(dir, "llm-relay-2"), filepath.Join(dir, "llm-relay-2")},
 	}
@@ -238,5 +241,12 @@ func TestCanonicalExePath(t *testing.T) {
 		if got := canonicalExePath(c.in); got != c.want {
 			t.Errorf("%s: canonicalExePath(%q) = %q，期望 %q", c.name, c.in, got, c.want)
 		}
+	}
+	// EvalSymlinks 对 (deleted) 路径必然失败 → 走失败分支，仍须还原成正位。
+	if got := resolveSelfPath(exe + " (deleted)"); got != exe {
+		t.Errorf("resolveSelfPath(deleted) = %q，期望正位 %q", got, exe)
+	}
+	if got := resolveSelfPath(exe); got != exe {
+		t.Errorf("resolveSelfPath(正位) = %q，期望 %q", got, exe)
 	}
 }

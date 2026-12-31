@@ -35,6 +35,11 @@ export const useVersionStore = defineStore('version', () => {
 
   // ---- 进行中的任务 ----
   const task = ref<UpdateTask | null>(null)
+  // taskLost 表示「刚才还在跑的任务，后端忽然说没有任务了」。
+  // 无感交接成功后老进程关闭监听、新进程在服务 —— 而任务是内存态，
+  // 新进程里查不到它。这不是失败，是切换已经发生：界面据此转入「等新进程」
+  // 而不是停在永远不会走完的进度条上。
+  const taskLost = ref(false)
   // 正在跑的任务。
   //
   // 三个条件缺一不可：有 id（idle 的空任务没有）、未结束、且不是
@@ -92,6 +97,7 @@ export const useVersionStore = defineStore('version', () => {
 
   /** 启动一次更新，返回任务。失败时抛出（由界面显示原因）。 */
   async function startUpdate(mode?: string): Promise<UpdateTask> {
+    taskLost.value = false
     const t = await versionApi.start(mode)
     task.value = t
     // 更新之后「有没有新版本」的答案就变了，清掉缓存
@@ -101,6 +107,7 @@ export const useVersionStore = defineStore('version', () => {
 
   /** 回滚。version 留空 = 本地回退到上一版（不联网）。 */
   async function rollback(version?: string): Promise<UpdateTask> {
+    taskLost.value = false
     const t = await versionApi.rollback(version)
     task.value = t
     clearCheck()
@@ -115,6 +122,9 @@ export const useVersionStore = defineStore('version', () => {
       // 它不能当成「有任务」，否则界面会显示一个 0% 的进度条
       // 与一个永远不出现的完成状态。
       if (t && t.phase === 'idle' && !t.id) {
+        // 之前有任务在跑、现在后端说没有：进程已经换了（无感交接成功），
+        // 新进程内存里没有这个任务。标记 taskLost，让界面转入等新进程。
+        if (task.value && task.value.id && !task.value.done) taskLost.value = true
         return task.value
       }
       task.value = t
@@ -156,6 +166,7 @@ export const useVersionStore = defineStore('version', () => {
     checkLoading,
     checkError,
     task,
+    taskLost,
     // getters
     checkedOnce,
     taskRunning,

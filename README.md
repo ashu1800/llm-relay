@@ -292,13 +292,25 @@ Get-Content -Wait "$env:ProgramData\llm-relay\logs\llm-relay.log"   # 实时日�
   刷新页面也不丢；
 - **校验和缺失即拒绝安装**、**替换前留 `.backup`**（回滚不依赖网络）；
 - **更新完不自动重启**：新版本若启动就崩，自动重启会变成崩溃循环，而留在旧进程上的
-  管理台正是唯一的救援入口。
+  管理台正是唯一的救援入口。（Linux + systemd `Type=notify` 下例外：替换完成后会自动
+  走无感交接，见下一节 —— 交接失败时老进程继续服务，不会退出。）
 
 ### 无感更新（Linux + systemd）
 
 更新时线上请求**不会中断**：老进程把监听套接字交给新进程，新进程立刻接手新连接，
 老进程把手上的请求（包括正在流式返回的对话）跑完再退出 —— 期间没有任何一刻
 端口是关着的。实现见 `backend/internal/upgrade`。
+
+触发方式有两种，都走同一套交接：
+
+- **管理台一键更新 / 回滚 / 立即重启**：替换完可执行文件后**自动**发起交接，
+  不需要再手动点「立即重启」；界面看到 `handoff=pending/ok` 后自动等新进程
+  接手并刷新。自动交接失败时（新进程 30 秒内没就绪等）老进程**继续服务**，
+  任务标明 `handoff=failed` 并提示可稍后手动重启；
+- **`deploy/install.sh` 重新运行（升级部署）**：替换二进制后向运行中的旧进程发
+  `SIGUSR2` 触发同一套交接（不需要管理台凭据）；升级前先探测 `/healthz` 的
+  `hot_restart`、并比对单元文件与 `.env` 实质内容是否未变，改了配置/单元或
+  旧版本不支持时自动回退 `systemctl restart`。
 
 前提是 systemd 单元为 `Type=notify`（`deploy/install.sh` 写的就是它）：
 
@@ -310,7 +322,7 @@ Get-Content -Wait "$env:ProgramData\llm-relay\logs\llm-relay.log"   # 实时日�
 - 破坏性迁移（删列/删表）在排空窗口内会出现新旧两代代码同跑，这类变更应按
   expand/contract 拆到两个版本；
 - `systemctl restart llm-relay` 这类外部重启仍是硬重启（systemd 先停后起）：
-  无感只覆盖「管理台一键更新 / 立即重启」这条应用内路径。
+  无感只覆盖「管理台一键更新 / 立即重启 / 回滚」与 `install.sh` 升级这条路径。
 
 检测走 GitHub Releases API，未配 token 限额每小时 60 次。**服务端每 5 分钟自己检测一次**
 （后台定时，进程启动一分钟后开始；未配 token 时每小时 12 次，占共享限额的五分之一），

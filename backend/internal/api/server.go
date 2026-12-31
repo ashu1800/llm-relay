@@ -18,6 +18,7 @@ import (
 	"llm-relay/internal/secure"
 	"llm-relay/internal/store"
 	"llm-relay/internal/update"
+	"llm-relay/internal/upgrade"
 	"llm-relay/internal/version"
 	"llm-relay/internal/web"
 )
@@ -221,12 +222,19 @@ func (s *Server) registerStatic(r *gin.Engine) {
 // **新进程**起来才刷新页面，判据就是「探到的 uptime 比重启前小」
 // （见 frontend/src/components/restartGate.ts）—— 让前端去解析 "1h2m3s"
 // 这种格式既啰嗦又容易错，直接给毫秒数。
+//
+// version 与 hot_restart 是给部署脚本（deploy/install.sh）用的：升级时先探
+// 运行中的旧进程是否支持无感交接（Linux + systemd Type=notify），支持就发
+// SIGUSR2 让它交接监听套接字，不支持（旧版本）则回退 systemctl restart。
+// 旧版本没有这两个字段，脚本据此自然走回退路径。
 func (s *Server) healthz(c *gin.Context) {
 	up := time.Since(s.startedAt)
 	c.JSON(http.StatusOK, gin.H{
-		"status":    "ok",
-		"uptime":    up.Round(time.Second).String(),
-		"uptime_ms": up.Milliseconds(),
+		"status":      "ok",
+		"version":     version.Version,
+		"uptime":      up.Round(time.Second).String(),
+		"uptime_ms":   up.Milliseconds(),
+		"hot_restart": upgrade.Supported(),
 	})
 }
 

@@ -41,7 +41,7 @@ import {
 } from '@ant-design/icons-vue'
 import { useVersionStore } from '@/stores/version'
 import { versionApi, type RollbackCandidate } from '@/api/version'
-import { RESTART_COUNTDOWN_MS, canReloadAfterRestart } from '@/components/restartGate'
+import { RESTART_COUNTDOWN_MS, canReloadAfterHandoff, canReloadAfterRestart, taskInHandoff } from '@/components/restartGate'
 // 弹层的键盘可达性（打开移焦 / Esc 关闭 / 关闭还焦）：与看板主题弹层、列设置共用
 import { usePopoverA11y } from '@/composables/usePopoverA11y'
 
@@ -71,6 +71,11 @@ const applyError = ref('')
 const restarting = ref(false)
 const restartCountdown = ref(0)
 const justFinished = ref<'update' | 'rollback' | ''>('')
+// updateBeforeMs：点「更新/回滚」前读到的进程 uptime。自动无感交接后
+// 新进程的 uptime 一定比它小（与「立即重启」同一判据，见 restartGate.ts）。
+let updateBeforeMs: number | null = null
+// handoffWaiting：已经在等新进程接手（防止轮询回调重复触发）。
+let handoffWaiting = false
 
 // ---- 回滚 ----
 const rollbackOpen = ref(false)
@@ -184,6 +189,21 @@ function startPolling() {
   stopPolling()
   pollTimer = setInterval(async () => {
     const t = await store.pollProgress()
+    // 自动无感交接（Linux + systemd Type=notify）：替换文件后后端直接发起
+    // 交接，不需要用户再点「立即重启」。任务进入 pending/ok，或任务在运行中
+    // 突然消失（新进程内存里没有这个任务），都说明进程已经换了 ——
+    // 转入「等新进程」并刷新页面，而不是停在进度条或要求手动重启。
+    if (t && t.id && taskInHandoff(t)) {
+      stopPolling()
+      justFinished.value = t.kind === 'rollback' ? 'rollback' : 'update'
+      void waitAndReloadAfterHandoff()
+      return
+    }
+    if (store.taskLost) {
+      stopPolling()
+      void waitAndReloadAfterHandoff()
+      return
+    }
     // 只在「有一个带 id 的真实任务且它结束了」时才收尾 ——
     // 后端在没有任务时返回的是 idle 占位对象（无 id），
     // 把它也当成「刚结束」会让面板凭空显示一次成功提示
@@ -219,6 +239,9 @@ async function doUpdate() {
   applying.value = true
   applyError.value = ''
   justFinished.value = ''
+  handoffWaiting = false
+  // 必须在启动更新之前读：无感交接后新进程的 uptime 会比它小
+  updateBeforeMs = await currentUptimeMs()
   try {
     await store.startUpdate()
     startPolling()
@@ -302,6 +325,35 @@ async function waitAndReload(beforeMs: number | null) {
   message.warning('没有等到服务重启完成（可能重启没有生效），请检查服务状态（journalctl -u llm-relay）')
 }
 
+// 自动无感交接后的刷新：与「立即重启」不同，不需要 8 秒倒计时 ——
+// 新进程在交接时就已就绪（READY 之后老进程才开始排空），
+// 判据仍是「探到的新进程 uptime 比更新前小」（restartGate.ts）。
+async function waitAndReloadAfterHandoff() {
+  if (handoffWaiting) return
+  handoffWaiting = true
+  const beforeMs = updateBeforeMs
+  if (beforeMs === null) {
+    // 更新前没读到 uptime（极少见）：交接已确认发生（pending/ok/任务消失），
+    // 给页面一点时间切到新进程后刷新。
+    await new Promise((r) => setTimeout(r, 1500))
+    window.location.reload()
+    return
+  }
+  const deadline = Date.now() + 30_000
+  while (Date.now() < deadline) {
+    const uptimeMs = await currentUptimeMs()
+    if (canReloadAfterHandoff(beforeMs, uptimeMs)) {
+      window.location.reload()
+      return
+    }
+    await new Promise((r) => setTimeout(r, 500))
+  }
+  handoffWaiting = false
+  // 超时：把任务状态再取一次（若交接失败，界面会回到「立即重启」入口）
+  await store.pollProgress()
+  message.warning('没有等到新进程接手（可能自动无感切换未完成），请检查服务状态（journalctl -u llm-relay）')
+}
+
 // ---- 回滚 ----
 async function toggleRollback() {
   rollbackOpen.value = !rollbackOpen.value
@@ -328,6 +380,9 @@ async function doRollback(version?: string) {
   if (rollingBack.value) return
   rollingBack.value = true
   rollbackError.value = ''
+  handoffWaiting = false
+  // 与 doUpdate 同：无感交接后新进程的 uptime 会比它小
+  updateBeforeMs = await currentUptimeMs()
   try {
     await store.rollback(version)
     rollbackOpen.value = false
@@ -366,6 +421,7 @@ const phaseText = computed(() => {
     downloading: '正在下载',
     verifying: '正在校验文件',
     installing: '正在安装',
+    switching: '正在无感切换',
     wait: '正在等待服务就绪',
     rolling_back: '正在回滚',
     done: '已完成',

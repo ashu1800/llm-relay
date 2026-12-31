@@ -32,3 +32,30 @@ export function canReloadAfterRestart(beforeMs: UptimeMs, uptimeMs: UptimeMs): b
   if (beforeMs === null) return true // 没有可比的基准，靠倒计时兜底
   return uptimeMs < beforeMs // 必须是新进程：旧进程还活着时 uptime 只会更大
 }
+
+/** 更新/回滚任务上自动无感交接的字段（后端 update.Task.handoff）。 */
+export interface HandoffTaskLike {
+  handoff?: string
+}
+
+/**
+ * 更新/回滚任务是否已触发自动无感交接（Linux + systemd Type=notify）。
+ *
+ * `pending` = 正在交接，`ok` = 新进程已接手 —— 两者都说明不需要再点
+ * 「立即重启」：界面应直接转入「等新进程（uptime 变小）并刷新」。
+ * `failed` 或空串则保持手动重启入口。
+ */
+export function taskInHandoff(task: HandoffTaskLike | null | undefined): boolean {
+  return task?.handoff === 'pending' || task?.handoff === 'ok'
+}
+
+/**
+ * 自动无感交接成功后要不要刷新页面。
+ *
+ * 与「立即重启」不同，不需要 8 秒倒计时：新进程在交接时就已就绪（写 READY
+ * 后老进程才开始排空）。但判据仍是「新进程的 uptime 比更新前小」，
+ * 免得任务刚进入 pending（新进程还没起来）就刷新到旧进程。
+ */
+export function canReloadAfterHandoff(beforeMs: UptimeMs, uptimeMs: UptimeMs): boolean {
+  return canReloadAfterRestart(beforeMs, uptimeMs)
+}

@@ -1131,6 +1131,49 @@ unixgram）。**真正的交接只能在 Linux + systemd 上验**（开发机是
 老进程开始排空在途请求」与「排空完成，老进程退出」，同时用一个长请求
 （`curl` 一个 SSE 接口）确认它没有断。
 
+### 更新部署零感知：自动交接 + install.sh 无感升级（2026-12-30）
+
+上一节只覆盖了「管理台一键更新 → 手动点立即重启」：更新完成不自动交接，
+`install.sh` 升级部署仍是 `systemctl restart`（先停后起，在途请求被切、
+几秒空窗），Windows 仍没有无感路径。本次把 Linux + systemd 的两条路径补齐：
+
+- **一键更新 / 回滚后自动无感交接**：`update.Service` 新增 `SetAutoHandoff(fn)`，
+  `cmd/server` 在 `upgrade.Supported()` 时注入；更新/回滚的 `installRelease`
+  替换完文件后统一走 `finishAfterInstall`：钩子为 nil（Windows/非 systemd/测试）
+  保持「重启服务后生效」；有钩子则先把任务置 `phase=switching, handoff=pending`
+  再执行与手动重启同一套 `handoff()`（Spawn 新进程 → 等 READY → NotifyMainPID），
+  成功置 `handoff=ok`，失败置 `handoff=failed` 并让**老进程继续服务**（自动流程
+  没人盯，不能因一次失败的切换退掉正在服务的进程；手动重启路径仍退回
+  「退出让 systemd 拉起」，因为更新必须落地）。任务新增 `handoff` 字段
+  （`""`/`pending`/`ok`/`failed`，omitempty）；主循环把 `handoff` 改成返回 error，
+  新增 `autoHandoffCh` 分支，失败时 `continue` 不取消 `bgCtx`。
+- **前端**：`version` store 新增 `taskLost`（之前有任务在跑、后端忽然回 idle 无
+  id 任务 = 进程已换，新进程内存里没有任务）；`VersionBadge` 在更新/回滚启动前
+  记下 `/healthz` 的 `uptime_ms`，轮询到 `handoff=pending/ok` 或 `taskLost` 后
+  直接进入 `waitAndReloadAfterHandoff`（探到新进程 uptime 变小即刷新，无需 8 秒
+  倒计时）；`handoff=failed` 时任务完成、界面回到「立即重启以生效」入口。
+- **`install.sh` 升级部署无感**：替换二进制前先探测运行中的旧进程（`/healthz`
+  的 `hot_restart=true`、`systemctl show -p MainPID/Type`、单元文件与 `.env`
+  去掉时间戳注释后的实质内容）；安装改为同目录临时文件 + `mv` 原子替换；
+  条件全部满足（旧进程支持、单元与配置未变）则 `kill -USR2` 触发交接，轮询
+  `/healthz` 直到 uptime 小于升级前（新进程接手；交接失败回退退出时同样成立），
+  超时或任一条件不满足则 `systemctl restart`。`/healthz` 新增 `version` 与
+  `hot_restart` 字段供脚本判定（旧版本没有这两个字段，自然回退）。
+- **SIGUSR2**：`cmd/server/signal_unix.go` 用 `signal.Notify` 接管 SIGUSR2
+  （不接管默认动作是终止进程），仅在 `upgrade.Supported()` 时触发交接，
+  否则只记一条日志忽略；Windows 为空实现。
+- **已知边界**：Windows（SCM）仍不支持无感（`upgrade.Supported()` 恒 false，
+  更新完仍提示手动重启）；`install.sh` 改了 `.env`/单元（端口、密钥、数据库、
+  代理等）时必须硬重启重新加载配置，这是刻意取舍；排空窗口内新旧同跑与
+  expand/contract 约束同上节。
+
+**验证**：`internal/update/handoff_test.go` 钉住四种收尾（未注入钩子保持手动、
+自动成功 `handoff=ok`、自动失败 `handoff=failed` 且任务不失败并带原因、
+回滚文案）；`api/admin_system_test.go` 钉住 `/healthz` 带 `version` 与
+`hot_restart`。交接本身仍只能在 Linux + systemd 上验：`install.sh` 升级时
+应看到「无感升级已生效：新进程已接手」，同时长 SSE 请求不断；管理台一键更新
+完成后页面自动刷新且版本号变为新版本。
+
 ## UI 还原说明
 
 设计令牌与布局尺寸均通过 Chrome DevTools Protocol 抓取参考站（`llm.ohub.vip`）

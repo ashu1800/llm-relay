@@ -291,6 +291,46 @@ func run(ctx context.Context) error {
 	var restartOnce sync.Once
 	requestRestart := func() { restartOnce.Do(func() { close(restartCh) }) }
 
+	// 自动无感交接（2026-12-30）：更新/回滚替换完可执行文件后，由更新服务
+	// 回调这里发起与「立即重启」同一套交接，用户不必再手动点一次。
+	//
+	// 为什么单独一条通道、而不是复用 restartCh：手动重启失败时按老路退出
+	// （更新必须落地，宁可中断一次）；自动交接失败时必须让老进程**继续服务**
+	// （没人盯着，不能因为一次失败的切换把正在服务的进程退掉），所以结果要回传。
+	autoHandoffCh := make(chan chan error, 1)
+	autoHandoff := func(ctx context.Context) error {
+		res := make(chan error, 1)
+		select {
+		case autoHandoffCh <- res:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		select {
+		case err := <-res:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	// 只在支持无感交接的环境注入：Windows / 非 systemd 下没有自动交接可言，
+	// 保持「更新完提示手动重启」（退出重启会中断业务，且新版本启动即崩会成崩溃循环）。
+	if upgrade.Supported() {
+		updateSvc.SetAutoHandoff(autoHandoff)
+	}
+
+	// SIGUSR2：供 deploy/install.sh 升级部署时触发无感交接（没有管理台凭据
+	// 也能用）。只在支持无感交接的环境响应 —— 其它情况（终端直接运行）
+	// 收到 SIGUSR2 如果跟着走「退出让托管方拉起」会把进程直接退掉。
+	stopReload := watchReloadSignal(func() {
+		if !upgrade.Supported() {
+			logger.Info("收到 SIGUSR2，但当前环境不支持无感交接，已忽略", "reason", upgrade.UnsupportedReason())
+			return
+		}
+		logger.Info("收到 SIGUSR2（部署升级触发），开始无感交接")
+		requestRestart()
+	})
+	defer stopReload()
+
 	srv := api.New(&api.Deps{
 		Config:  cfg,
 		Store:   st,
@@ -413,35 +453,50 @@ func run(ctx context.Context) error {
 		logger.Warn("通知老进程就绪失败", "err", err)
 	}
 
-	select {
-	case err := <-errCh:
-		return err
-	case <-ctx.Done():
-		logger.Info("收到停止请求，开始优雅关闭", "os", runtime.GOOS)
-		bgCancel()
-		// 退出预算按平台取：Windows 的停机宽限只有约 5 秒，
-		// 用 Linux 的 5.0s 会踩线被强杀（见常量处的说明）。
-		httpTimeout, flushTimeout, headerGrace := shutdownBudget()
-		stopServing(httpSrv, conns, logs, headerGrace, httpTimeout, flushTimeout, logger)
-		logger.Info("已退出")
-		return nil
-	case <-restartCh:
-		bgCancel()
-		if handoff(ln, logger) {
-			// 新进程已经接手新连接：这里只负责把手上的请求跑完。
-			// 排空上限是分钟级（一次对话本来就可能跑几分钟），而这段时间
-			// 服务由新进程提供，老进程多留一会儿不影响任何人。
+	for {
+		select {
+		case err := <-errCh:
+			return err
+		case <-ctx.Done():
+			logger.Info("收到停止请求，开始优雅关闭", "os", runtime.GOOS)
+			bgCancel()
+			// 退出预算按平台取：Windows 的停机宽限只有约 5 秒，
+			// 用 Linux 的 5.0s 会踩线被强杀（见常量处的说明）。
+			httpTimeout, flushTimeout, headerGrace := shutdownBudget()
+			stopServing(httpSrv, conns, logs, headerGrace, httpTimeout, flushTimeout, logger)
+			logger.Info("已退出")
+			return nil
+		case <-restartCh:
+			bgCancel()
+			if err := handoff(ln, logger); err == nil {
+				// 新进程已经接手新连接：这里只负责把手上的请求跑完。
+				// 排空上限是分钟级（一次对话本来就可能跑几分钟），而这段时间
+				// 服务由新进程提供，老进程多留一会儿不影响任何人。
+				stopServing(httpSrv, conns, logs, shutdownHeaderGrace, cfg.Update.DrainTimeout, 5*time.Second, logger)
+				logger.Info("排空完成，老进程退出（服务由新进程继续提供）")
+				return nil
+			}
+			// 退回老路：立刻退出，由 systemd 的 Restart=always 用新二进制拉起。
+			// 这里**不排空** —— 老进程还占着端口，多等一秒就多一秒没人服务。
+			code := api.RestartExitCode()
+			logger.Info("按传统方式重启以应用更新", "exit_code", code)
+			time.Sleep(200 * time.Millisecond)
+			os.Exit(code)
+			return nil
+		case resCh := <-autoHandoffCh:
+			err := handoff(ln, logger)
+			resCh <- err
+			if err != nil {
+				// 交接未完成：老进程继续服务（后台循环不取消），
+				// 更新任务会提示「可稍后手动重启生效」。
+				logger.Warn("自动无感交接未完成，老进程继续服务", "err", err)
+				continue
+			}
+			bgCancel()
 			stopServing(httpSrv, conns, logs, shutdownHeaderGrace, cfg.Update.DrainTimeout, 5*time.Second, logger)
 			logger.Info("排空完成，老进程退出（服务由新进程继续提供）")
 			return nil
 		}
-		// 退回老路：立刻退出，由 systemd 的 Restart=always 用新二进制拉起。
-		// 这里**不排空** —— 老进程还占着端口，多等一秒就多一秒没人服务。
-		code := api.RestartExitCode()
-		logger.Info("按传统方式重启以应用更新", "exit_code", code)
-		time.Sleep(200 * time.Millisecond)
-		os.Exit(code)
-		return nil
 	}
 }
 
@@ -470,23 +525,24 @@ func openListener(addr string, logger *slog.Logger) (net.Listener, bool, error) 
 
 // handoff 尝试无感交接：新进程接手监听套接字并开始服务。
 //
-// 返回 true 表示可以开始排空（调用方之后只负责把在途请求跑完再退出）。
-// 任何一步失败都返回 false，调用方退回「退出让 systemd 拉起」的老路 ——
-// 更新必须落地：宁可中断一次，也不能让用户点了更新之后什么都没发生。
-func handoff(ln net.Listener, logger *slog.Logger) bool {
+// 返回 nil 表示新进程已接手，调用方可以开始排空（之后只负责把在途请求
+// 跑完再退出）。任何一步失败都返回原因：手动重启路径据此退回「退出让
+// systemd 拉起」的老路（更新必须落地）；自动交接路径据此让老进程继续
+// 服务并把原因告诉更新任务（自动流程失败不能退掉正在服务的进程）。
+func handoff(ln net.Listener, logger *slog.Logger) error {
 	if reason := upgrade.UnsupportedReason(); reason != "" {
 		logger.Info("本次更新无法无感交接，将按传统方式重启", "reason", reason)
-		return false
+		return errors.New(reason)
 	}
 	exe, err := update.SelfPath()
 	if err != nil {
 		logger.Warn("无法定位可执行文件，按传统方式重启", "err", err)
-		return false
+		return err
 	}
 	child, err := upgrade.Spawn(exe, ln, os.Args[1:], handoffTimeout)
 	if err != nil {
 		logger.Warn("新进程没有起来，老进程继续服务（本次更新未应用）", "err", err)
-		return false
+		return err
 	}
 	// 先把 systemd 的主进程身份交出去，再让老进程退出。
 	// 顺序不能反：老进程一退，systemd 就按 cgroup 清理，
@@ -494,10 +550,10 @@ func handoff(ln net.Listener, logger *slog.Logger) bool {
 	if err := upgrade.NotifyMainPID(child.Pid); err != nil {
 		logger.Warn("移交 systemd 主进程身份失败，终止新进程并按传统方式重启", "err", err)
 		_ = child.Kill()
-		return false
+		return err
 	}
 	logger.Info("新进程已接手，老进程开始排空在途请求", "child_pid", child.Pid)
-	return true
+	return nil
 }
 
 // stopServing 停止接受新连接、等在途请求收尾，然后冲刷日志队列。

@@ -199,6 +199,33 @@ type Service struct {
 	// 而并发的文件替换会把备份文件搅乱，让回滚失去依据。
 	taskMu sync.Mutex
 	task   *Task
+
+	// autoHandoff 由装配层（cmd/server）在支持无感交接的环境注入：
+	// 替换可执行文件成功后调用它，让新进程接手监听套接字、老进程排空在途请求。
+	// 返回 nil = 新进程已接手（老进程即将排空退出）；
+	// 返回错误 = 本次交接未完成，当前进程继续服务（更新已落盘，可稍后手动重启）。
+	// 为 nil 表示当前环境不支持自动交接（Windows / 非 systemd / 测试），
+	// 保持「更新完手动重启」的旧路径。
+	handoffMu     sync.RWMutex
+	autoHandoffFn func(ctx context.Context) error
+}
+
+// SetAutoHandoff 注入「替换完成后自动无感交接」的钩子。
+//
+// 为什么由装配层注入而不是 update 包自己调 upgrade：
+// update 只负责把新文件放到磁盘上，它不知道监听套接字在谁手里、
+// 也不知道 systemd 的 MAINPID 该交给谁 —— 那是 cmd/server 的职责。
+// 注入还让「不支持无感的环境」天然退回旧路径（钩子为 nil）。
+func (s *Service) SetAutoHandoff(fn func(ctx context.Context) error) {
+	s.handoffMu.Lock()
+	s.autoHandoffFn = fn
+	s.handoffMu.Unlock()
+}
+
+func (s *Service) autoHandoff() func(ctx context.Context) error {
+	s.handoffMu.RLock()
+	defer s.handoffMu.RUnlock()
+	return s.autoHandoffFn
 }
 
 // Task 是一次更新任务的进度快照。
@@ -220,6 +247,16 @@ type Task struct {
 	Ended   *time.Time `json:"ended,omitempty"`
 	Failed  bool       `json:"failed"`
 	Done    bool       `json:"done"`
+
+	// Handoff 是替换文件后自动无感交接的结果，前端据此决定下一步：
+	//	""        未尝试（当前环境不支持自动交接，或任务尚未走到替换完成）
+	//	"pending" 正在交接（新进程正在接手监听套接字；前端转入「等新进程」）
+	//	"ok"      新进程已接手，老进程即将排空退出
+	//	"failed"  尝试交接但未完成，老进程继续服务（界面回到手动重启入口）
+	// 为什么需要这个字段：交接成功后老进程立刻关闭监听，前端下一次轮询
+	// 很可能已经落到新进程 —— 而任务是内存态，新进程里查不到它。
+	// 只靠任务状态会把「切换成功」误判成「任务丢了」。
+	Handoff string `json:"handoff,omitempty"`
 
 	// Logs 是给界面看的任务日志（失败时用它排查原因）。
 	// 不加 omitempty：空数组与「字段不存在」在前端是两件事 ——
@@ -248,7 +285,7 @@ func (t *Task) Snapshot() *Task {
 	cp := &Task{
 		ID: t.ID, Kind: t.Kind, Target: t.Target, Phase: t.Phase,
 		Percent: t.Percent, Message: t.Message, Started: t.Started,
-		Ended: t.Ended, Failed: t.Failed, Done: t.Done,
+		Ended: t.Ended, Failed: t.Failed, Done: t.Done, Handoff: t.Handoff,
 		Logs: append([]string{}, t.logs...),
 	}
 	return cp
@@ -852,9 +889,53 @@ func (s *Service) runBinaryUpdate(ctx context.Context, t *Task) {
 		return
 	}
 
-	s.setTask(t, "done", 100,
-		fmt.Sprintf("已更新到 v%s，重启服务后生效（上一版本已备份，可回滚）", target))
+	s.finishAfterInstall(ctx, t, fmt.Sprintf("已更新到 v%s（上一版本已备份，可回滚）", target))
 	s.logger.Info("更新完成", "from", version.Version, "to", target, "exe", exePath)
+}
+
+// finishAfterInstall 在可执行文件替换成功后收尾：
+//
+//   - 装配层注入了自动交接钩子（Linux + systemd Type=notify）→ 尝试无感交接：
+//     新进程接手监听套接字并开始 accept 后，老进程才进入排空；
+//   - 未注入（Windows / 非 systemd / 测试）→ 保持「重启服务后生效」的手动路径。
+//
+// 自动交接失败时任务仍算完成（文件已落盘），但 handoff=failed 并如实说明：
+// 当前进程继续服务，用户可稍后手动重启 —— 自动流程里没有人在盯，
+// 一次失败的交接不能把正在服务的进程退掉。
+func (s *Service) finishAfterInstall(ctx context.Context, t *Task, okMsg string) {
+	fn := s.autoHandoff()
+	if fn == nil {
+		s.setTaskWithHandoff(t, "done", 100, okMsg+"，重启服务后生效", "")
+		s.finishTask(t)
+		return
+	}
+	// 先落 pending 再交接：新进程接手后老进程立刻关闭监听，前端下一次轮询
+	// 可能已经落到新进程（内存里没有这个任务）；看到 pending 就转入「等新进程」。
+	s.setTaskWithHandoff(t, "switching", 95, okMsg+"，正在无感切换（服务不中断）", "pending")
+	if err := fn(ctx); err == nil {
+		s.setTaskWithHandoff(t, "done", 100, okMsg+"，新进程已接手（无感切换完成，服务未中断）", "ok")
+		s.logger.Info("更新后无感交接成功", "task", t.ID)
+	} else {
+		s.setTaskWithHandoff(t, "done", 100,
+			okMsg+"，但自动无感切换未完成（"+err.Error()+"）；当前进程继续服务，可稍后手动重启生效", "failed")
+		s.logger.Warn("更新后自动无感交接失败，当前进程继续服务", "task", t.ID, "err", err)
+	}
+	// 置 Done 让任务在轮询里呈现为已结束（调用方的 defer s.finishTask 幂等）。
+	s.finishTask(t)
+}
+
+// setTaskWithHandoff 与 setTask 相同，但额外记录自动交接状态。
+func (s *Service) setTaskWithHandoff(t *Task, phase string, percent int, message, handoff string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.Phase = phase
+	t.Percent = percent
+	t.Message = message
+	t.Handoff = handoff
+	t.logs = append(t.logs, fmt.Sprintf("[%s] %s", phase, message))
+	if len(t.logs) > 100 {
+		t.logs = t.logs[len(t.logs)-100:]
+	}
 }
 
 // installRelease 完成「找平台产物 → 下载 → 校验 → 解压 → 替换」的安装尾巴。
@@ -1081,7 +1162,11 @@ func (s *Service) Rollback(ctx context.Context, targetVersion string) (*Task, er
 			if err := RestoreBackup(exePath); err != nil {
 				s.failTask(t, "回滚失败: %v", err)
 			} else {
-				s.setTask(t, "done", 100, "已恢复到上一版本，重启服务后生效")
+				// 本地回滚只是 rename，毫秒级；给自动交接一个独立的上限，
+				// 不让它无限期挂着（交接本身最多等新进程 30 秒）。
+				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				defer cancel()
+				s.finishAfterInstall(ctx, t, "已恢复到上一版本")
 			}
 			s.finishTask(t)
 		}()
@@ -1172,7 +1257,7 @@ func (s *Service) runDownloadRollback(ctx context.Context, t *Task, exePath, tar
 		return
 	}
 
-	s.setTask(t, "done", 100, fmt.Sprintf("已回滚到 v%s，重启服务后生效", target))
+	s.finishAfterInstall(ctx, t, fmt.Sprintf("已回滚到 v%s", target))
 }
 
 // Cancel 取消当前任务（目前只在 binary 形态有意义）。

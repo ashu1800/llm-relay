@@ -38,22 +38,35 @@ func SelfPath() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("无法定位当前可执行文件: %w", err)
 	}
+	return resolveSelfPath(exe), nil
+}
+
+// resolveSelfPath 把 os.Executable() 给出的路径解成安装路径。
+//
+// 两条分支都要过 canonicalExePath：Linux 上旧 inode 被 unlink 后
+// （install.sh 的 mv 原子覆盖），/proc/self/exe 读出来是
+// "/opt/llm-relay/llm-relay (deleted)" —— EvalSymlinks 对不存在的路径
+// 必然失败，若失败分支直接返回原路径，交接就会 exec 一个不存在的文件。
+func resolveSelfPath(exe string) string {
 	resolved, err := filepath.EvalSymlinks(exe)
 	if err != nil {
 		// 解析失败（极少见：路径被删了、权限不足）就用原路径，
-		// 这不应该让整个更新功能不可用
-		return exe, nil
+		// 但仍要把 (deleted) / .backup 这类尾巴还原成正位安装路径。
+		return canonicalExePath(exe)
 	}
-	return canonicalExePath(resolved), nil
+	return canonicalExePath(resolved)
 }
 
 // canonicalExePath 把「运行中那个 inode 的当前名字」还原成「安装路径」。
 //
-// 三种会被误当成安装路径的名字，都由本包的替换流程产生：
+// 四种会被误当成安装路径的名字：
 //   - <exe>.backup        —— 替换时旧文件的让位名（回滚目标）；
 //   - <exe>.rollback-from —— 回滚时「回滚前正在跑的那一版」的临时名；
 //   - <exe>.<时间戳>[-N]  —— moveAside 给「删不掉只好挪开」的运行中影像
-//     起的名字（Windows 上是刚需，Linux 上同一套逻辑照用）。
+//     起的名字（Windows 上是刚需，Linux 上同一套逻辑照用）；
+//   - <exe> (deleted)     —— Linux 的 /proc/self/exe 在旧 inode 被 unlink
+//     （deploy/install.sh 用 mv 原子覆盖二进制）后的 readlink 结果。
+//     不还原的话无感升级会照着不存在的路径 exec，交接失败。
 //
 // 判据是「去掉后缀后的文件真的存在」：只有正位上有文件才认它是安装路径，
 // 否则原样返回 —— 宁可让调用方拿到真实路径，也不要凭空拼一个不存在的。
@@ -69,6 +82,13 @@ func canonicalExePath(p string) string {
 			return full, true
 		}
 		return "", false
+	}
+	// Linux unlink 后的 /proc/self/exe 尾巴（EvalSymlinks 对它会失败，
+	// 所以 SelfPath 回落时传进来的就是带这个尾巴的原路径）。
+	if base, ok := strings.CutSuffix(name, " (deleted)"); ok && base != "" {
+		if full, ok := exists(base); ok {
+			return full
+		}
 	}
 	for _, suffix := range []string{backupSuffix, ".rollback-from"} {
 		if base, ok := strings.CutSuffix(name, suffix); ok && base != "" {
