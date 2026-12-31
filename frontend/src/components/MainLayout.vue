@@ -16,7 +16,8 @@ import {
   MenuUnfoldOutlined,
   MenuOutlined,
   LogoutOutlined,
-  SearchOutlined
+  SearchOutlined,
+  ScanOutlined
 } from '@ant-design/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 import { message } from '@/utils/feedback'
@@ -79,6 +80,7 @@ const menus = [
   { key: '/console/dashboard', label: '数据看板', icon: DashboardOutlined },
   { key: '/console/keys', label: '密钥信息', icon: KeyOutlined },
   { key: '/console/channels', label: '渠道管理', icon: ApiOutlined },
+  { key: '/console/fingerprint', label: '指纹检测', icon: ScanOutlined },
   { key: '/console/proxies', label: '代理管理', icon: GlobalOutlined },
   { key: '/console/system', label: '系统设置', icon: SettingOutlined }
 ]
@@ -162,7 +164,7 @@ function onKeydown(e: KeyboardEvent) {
 // 三组，都是编辑器里通行的做法，用户不需要学：
 //   /          聚焦当前页的搜索框（VS Code / GitHub / 语雀都是它）
 //   r          刷新当前页（点那颗「刷新」按钮，与手点完全同一条路径）
-//   g 然后 d/k/c/f/p/s   跳到 看板 / 密钥 / 渠道 / 分组 / 代理 / 系统设置
+//   g 然后 d/k/c/f/p/s   跳到 看板 / 密钥 / 渠道 / 指纹检测 / 代理 / 系统设置
 //
 // 三条约束（每一条都是「不做会出事」的）：
 //   1. 焦点在输入框 / 文本域 / 下拉 / 可编辑区里时**一律不拦**。否则用户在
@@ -184,6 +186,7 @@ const GOTO_KEYS: Record<string, string> = {
   d: '/console/dashboard',
   k: '/console/keys',
   c: '/console/channels',
+  f: '/console/fingerprint',
   p: '/console/proxies',
   s: '/console/system'
 }
@@ -597,7 +600,7 @@ onUnmounted(() => {
             </div>
             <div class="keymap-row">
               <span class="keymap-desc">直达各管理页面</span>
-              <span class="keymap-keys"><kbd class="geek-kbd">G</kbd> 然后 <kbd class="geek-kbd">D / K / C / P / S</kbd></span>
+              <span class="keymap-keys"><kbd class="geek-kbd">G</kbd> 然后 <kbd class="geek-kbd">D / K / C / F / P / S</kbd></span>
             </div>
             <div class="keymap-row">
               <span class="keymap-desc">聚焦搜索框</span>

@@ -63,7 +63,7 @@ make build-embed             # 先构建前端、拷贝到 backend/internal/web/
 | `backend/internal/pricing/engine.go` | 模型级单价、渠道倍率与时段规则、定价快照 |
 | `backend/internal/netguard/` | 出站 SSRF 防护（图标抓取、代理测试） |
 | `backend/internal/update/` | 版本检测、下载校验、原子自替换、回滚 |
-| `frontend/src/views/` | 五个管理页（看板 / 密钥 / 渠道 / 代理 / 系统设置，另有登录页）；看板页含请求日志列表（与概览卡共用筛选） |
+| `frontend/src/views/` | 六个管理页（看板 / 密钥 / 渠道 / 指纹检测 / 代理 / 系统设置，另有登录页）；看板页含请求日志列表（与概览卡共用筛选） |
 | `frontend/src/components/RequestLogPanel.vue` | 日志表（列宽测量、实时插行、键盘模型） |
 | `frontend/src/composables/useLive.ts` | 全局单条 WebSocket、断线重连、连接状态判定 |
 

@@ -111,6 +111,7 @@ func registerChannelRoutes(g *gin.RouterGroup, s *Server) {
 	// 往渠道发一句 "hi" 看通不通。与真实转发走同一套代码，
 	// 所以它验证的是「中继实际会发出去的那个请求」，不是另拼一个
 	r.POST("/:id/test", s.testChannel)
+	r.POST("/:id/fingerprint", s.fingerprintChannel)
 	// 图标：空 body 表示去上游抓一个，带 icon 表示设置成自定义值
 	r.POST("/:id/icon", s.channelIcon)
 	// 预览抓取：不要求渠道已保存（新建时还没有 ID），只抓取不写库。

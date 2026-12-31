@@ -11,11 +11,43 @@ const REQUEST_TIMEOUT_MS = 15_000
 // 调用方 catch (e: any) 的用法不受影响。
 export class ApiError extends Error {
   status: number
-  constructor(message: string, status: number) {
+  /** 请求是否由调用方主动取消（区别于网络失败与超时） */
+  aborted: boolean
+  constructor(message: string, status: number, aborted = false) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.aborted = aborted
   }
+}
+
+/** 单次请求的附加选项：取消信号与可定制的超时/取消文案。 */
+export interface RequestOptions {
+  signal?: AbortSignal
+  timeoutMessage?: string
+  cancelMessage?: string
+}
+
+// 把调用方的取消信号与兜底超时信号合成一个。
+// 浏览器支持 AbortSignal.any 时直接用它；否则手工转发两者的 abort 事件。
+function combineSignals(primary?: AbortSignal | null, timeout?: AbortSignal | null): AbortSignal | undefined {
+  if (!primary) return timeout ?? undefined
+  if (!timeout) return primary
+  const any = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any
+  if (typeof any === 'function') return any.call(AbortSignal, [primary, timeout])
+  const ctrl = new AbortController()
+  if (primary.aborted) {
+    ctrl.abort(primary.reason)
+    return ctrl.signal
+  }
+  if (timeout.aborted) {
+    ctrl.abort(timeout.reason)
+    return ctrl.signal
+  }
+  const forward = (src: AbortSignal) => () => ctrl.abort(src.reason)
+  primary.addEventListener('abort', forward(primary), { once: true })
+  timeout.addEventListener('abort', forward(timeout), { once: true })
+  return ctrl.signal
 }
 
 // 网络层失败时的提示文案。
@@ -47,8 +79,18 @@ export function setOnUnauthorized(fn: () => void) {
   onUnauthorized = fn
 }
 
-async function request<T>(path: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
+async function request<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs?: number,
+  opts?: RequestOptions
+): Promise<T> {
+  const externalSignal = init?.signal ?? opts?.signal ?? undefined
+  const timeoutSignal = AbortSignal.timeout(timeoutMs ?? REQUEST_TIMEOUT_MS)
+  // 调用方传了取消信号时也要保留兜底超时：两者任一触发都中断 fetch。
+  const signal = combineSignals(externalSignal, timeoutSignal)
   let res: Response
+  let text = ''
   try {
     res = await fetch(BASE + path, {
       ...init,
@@ -56,16 +98,22 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs?: number):
       // 原来写在前面，调用方一旦传 headers 会把 Content-Type 整体覆盖掉。
       // 展开合并让默认头始终在场，调用方的头优先。
       headers: { 'Content-Type': 'application/json', ...init?.headers },
-      // 调用方显式传了 signal 就尊重它；否则给一个兜底超时。
-      // AbortSignal.timeout 到期抛的是 name 为 TimeoutError 的 DOMException，
-      // 与手动 abort 的 AbortError 是两个名字，可以区分提示。
-      signal: init?.signal ?? AbortSignal.timeout(timeoutMs ?? REQUEST_TIMEOUT_MS)
+      signal
     })
+    // 读体也必须在同一个取消/超时捕获范围内：长请求的响应体可能尚未读完
+    // 就触发超时或用户取消，否则这里会抛出未归类的 AbortError/TimeoutError。
+    text = await res.text()
   } catch (e: any) {
-    const timedOut = e?.name === 'TimeoutError'
-    throw new ApiError(timedOut ? timeoutError(timeoutMs) : NETWORK_ERROR, 0)
+    // 主动取消优先于超时判断：用户点了取消时不应显示「超时」或「无法连接」。
+    if (externalSignal?.aborted) {
+      throw new ApiError(opts?.cancelMessage || '请求已取消', 0, true)
+    }
+    const timedOut = e?.name === 'TimeoutError' || timeoutSignal.aborted
+    const msg = timedOut
+      ? (opts?.timeoutMessage || timeoutError(timeoutMs))
+      : NETWORK_ERROR
+    throw new ApiError(msg, 0)
   }
-  const text = await res.text()
   let data: any = null
   if (text) {
     try {
@@ -88,8 +136,8 @@ export const api = {
   // get 也接受自定义超时：检测更新要真的访问 api.github.com，
   // 国内直连时十几秒是常态，用 15 秒默认值会把「网络慢」表现成「检测失败」。
   get: <T>(path: string, timeoutMs?: number) => request<T>(path, undefined, timeoutMs),
-  post: <T>(path: string, body: unknown, timeoutMs?: number) =>
-    request<T>(path, { method: 'POST', body: JSON.stringify(body) }, timeoutMs),
+  post: <T>(path: string, body: unknown, timeoutMs?: number, opts?: RequestOptions) =>
+    request<T>(path, { method: 'POST', body: JSON.stringify(body), signal: opts?.signal }, timeoutMs, opts),
   put: <T>(path: string, body: unknown) =>
     request<T>(path, { method: 'PUT', body: JSON.stringify(body) }),
   del: <T>(path: string) => request<T>(path, { method: 'DELETE' })

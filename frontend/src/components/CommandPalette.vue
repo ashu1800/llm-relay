@@ -8,6 +8,7 @@ import {
   ApiOutlined,
   GlobalOutlined,
   SettingOutlined,
+  ScanOutlined,
   BgColorsOutlined,
   ThunderboltOutlined,
   EnterOutlined,
@@ -91,6 +92,14 @@ const baseCommands = computed<CommandItem[]>(() => {
       subtitle: '上游端点、协议、白名单与健康检测',
       keywords: ['channels', 'qudao', 'upstream', 'provider'],
       action: () => router.push('/console/channels')
+    },
+    {
+      id: 'nav-fingerprint',
+      category: 'nav',
+      title: '指纹检测',
+      subtitle: '对已保存渠道与凭据采样模型回复，匹配参考库候选',
+      keywords: ['fingerprint', 'zhiwen', 'jiance', 'scan', 'model'],
+      action: () => router.push('/console/fingerprint')
     },
     {
       id: 'nav-proxies',
@@ -282,6 +291,7 @@ function scrollToActive() {
                 <DashboardOutlined v-if="item.id === 'nav-dashboard'" />
                 <KeyOutlined v-else-if="item.id === 'nav-keys'" />
                 <ApiOutlined v-else-if="item.id === 'nav-channels' || item.category === 'model'" />
+                <ScanOutlined v-else-if="item.id === 'nav-fingerprint'" />
                 <GlobalOutlined v-else-if="item.id === 'nav-proxies'" />
                 <SettingOutlined v-else-if="item.id === 'nav-settings'" />
                 <BgColorsOutlined v-else-if="item.category === 'theme'" />

@@ -1,8 +1,8 @@
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitest/config'
+import vue from '@vitejs/plugin-vue'
 
-// 单元测试只测纯逻辑与组合式函数（.ts），不挂载组件 —— 不需要 vue 插件，
-// 独立成文件也是为了不把 vite.config.ts 的 dev 代理等开发期配置带进测试环境。
+// 独立配置让逻辑与页面交互测试共用 happy-dom，避免加载 dev 代理。
 // happy-dom 提供 localStorage / matchMedia / requestAnimationFrame，
 // theme store 与 useCopyFeedback 的用例需要它们。
 //
@@ -11,6 +11,7 @@ import { defineConfig } from 'vitest/config'
 // 一律用 @/ 互相引用（2026-09-30 主题 store 引入 @/utils/themes 时踩到，
 // 表现是「Failed to resolve import」）。
 export default defineConfig({
+  plugins: [vue()],
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url))

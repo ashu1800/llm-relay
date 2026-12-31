@@ -91,12 +91,12 @@ func (s *Server) testChannel(c *gin.Context) {
 	start := time.Now()
 	var attempted []uint
 	for i, ck := range keys {
-		plain, err := s.deps.Cipher.Decrypt(ck.APIKeyEnc)
+		cand, err := s.channelProbeCandidate(ch, binding, ck)
 		if err != nil {
 			writeUpstreamError(c, 500, "渠道密钥解密失败，请重新填写 API Key", "internal_error")
 			return
 		}
-		cand := relay.Candidate{Channel: ch, ChannelKeyProtocol: ck.Protocol, ChannelKeyID: ck.ID, ChannelKeyName: ck.Name, Binding: binding, APIKeyPlain: plain, Available: true}
+		plain := cand.APIKeyPlain
 		attempted = append(attempted, ck.ID)
 		att, err := s.deps.Service.Probe(ctx, cand, body)
 		// 只在上游明确表示该凭据没有此模型时换下一把，不掩盖鉴权、限流等错误。
@@ -136,6 +136,17 @@ func (s *Server) testChannel(c *gin.Context) {
 		c.JSON(http.StatusOK, result)
 		return
 	}
+}
+
+func (s *Server) channelProbeCandidate(ch model.Channel, binding model.ChannelModel, key model.ChannelKey) (relay.Candidate, error) {
+	plain, err := s.deps.Cipher.Decrypt(key.APIKeyEnc)
+	if err != nil {
+		return relay.Candidate{}, err
+	}
+	return relay.Candidate{
+		Channel: ch, Binding: binding, ChannelKeyID: key.ID, ChannelKeyName: key.Name,
+		ChannelKeyProtocol: key.Protocol, APIKeyPlain: plain, Available: true,
+	}, nil
 }
 
 func probeModelNotFound(att *relay.Attempt) bool {

@@ -38,6 +38,8 @@ const routes: RouteRecordRaw[] = [
       },
       { path: 'keys', name: 'keys', component: () => import('@/views/KeysView.vue'), meta: { title: '密钥信息' } },
       { path: 'channels', name: 'channels', component: () => import('@/views/ChannelsView.vue'), meta: { title: '渠道管理' } },
+      // 独立的指纹检测页：选择已保存渠道/凭据/模型发起采样，不改写渠道编辑页
+      { path: 'fingerprint', name: 'fingerprint', component: () => import('@/views/FingerprintView.vue'), meta: { title: '指纹检测' } },
       // 分组管理已随分组功能一起移除（2026-10-26）。旧地址保留为跳转：
       // 收藏与历史记录里可能还指着 /console/groups，落到渠道管理是最近的去处
       {

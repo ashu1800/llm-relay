@@ -10,6 +10,7 @@ import (
 
 	"llm-relay/internal/config"
 	"llm-relay/internal/consoleauth"
+	"llm-relay/internal/fingerprint"
 	"llm-relay/internal/model"
 	"llm-relay/internal/pricing"
 	"llm-relay/internal/relay"
@@ -64,8 +65,9 @@ type Deps struct {
 
 // Server 持有 HTTP 层状态。
 type Server struct {
-	deps      *Deps
-	startedAt time.Time
+	deps         *Deps
+	startedAt    time.Time
+	fingerprints fingerprint.Service
 	// keys 是密钥的进程内缓存（转发热路径不再每请求查库）；
 	// lastTouch 记录各密钥最近一次 last_used_at 落库时间，用于写库节流
 	keys      *keyCache
