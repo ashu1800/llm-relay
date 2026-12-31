@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 个人自用优先的大模型 API 网关：多协议入站 → 密钥级「模型 → 渠道优先级」故障转移 → 按「模型单价 × 渠道倍率」计费。
-Go 1.26.10 + Gin + GORM/PostgreSQL 后端，Vue 3 + Vite + Ant Design Vue 4 前端；前端产物
+Go 1.26.12 + Gin + GORM/PostgreSQL 后端，Vue 3 + Vite + Ant Design Vue 4 前端；前端产物
 `//go:embed` 进二进制，交付形态是单个裸二进制，由 systemd（Linux）或 SCM（Windows）托管。
 
 > 2026-10-26 破坏性重构：分组（ChannelGroup）整体移除。路由顺序由每把密钥的

@@ -246,7 +246,17 @@ func TestCanonicalExePath(t *testing.T) {
 	if got := resolveSelfPath(exe + " (deleted)"); got != exe {
 		t.Errorf("resolveSelfPath(deleted) = %q，期望正位 %q", got, exe)
 	}
-	if got := resolveSelfPath(exe); got != exe {
-		t.Errorf("resolveSelfPath(正位) = %q，期望 %q", got, exe)
+	// Windows 可能将临时目录的 8.3 短名展开为长名，两种写法应指向同一安装文件。
+	wantInfo, err := os.Stat(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := resolveSelfPath(exe)
+	gotInfo, err := os.Stat(got)
+	if err != nil {
+		t.Fatalf("读取解析后的安装文件 %q: %v", got, err)
+	}
+	if !os.SameFile(gotInfo, wantInfo) {
+		t.Errorf("resolveSelfPath(正位) = %q，期望指向安装文件 %q", got, exe)
 	}
 }

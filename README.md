@@ -11,7 +11,7 @@
 > 指定有序候选渠道（不选模型不允许创建密钥）；轮询 / 最低延迟策略、分组 RPM/TPM、
 > 分组日预算随之删除。旧库升级时自动把存量密钥按当时的渠道权重生成路由。
 
-- 后端 Go 1.26.10 + Gin，前端 Vue 3 + Ant Design Vue 4，PostgreSQL 存储
+- 后端 Go 1.26.12 + Gin，前端 Vue 3 + Ant Design Vue 4，PostgreSQL 存储
 - 默认监听 `127.0.0.1:8888`
 
 ## 特性
@@ -451,7 +451,7 @@ sudo systemctl restart llm-relay
 ## 本地开发
 
 ```bash
-# 后端（Go 1.26.10）
+# 后端（Go 1.26.12）
 cd backend
 go run ./cmd/server -config ../config.example.yaml
 
